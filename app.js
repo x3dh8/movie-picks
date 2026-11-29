@@ -1,4 +1,4 @@
-import { recommend, tasteSummary, availability, brandKey } from './engine.js';
+import { recommend, tasteSummary, availability, brandKey, eraProfile, allRecs } from './engine.js';
 import { Tmdb, trimMovie } from './api.js';
 
 /* ---------- helpers ---------- */
@@ -32,7 +32,7 @@ const REGIONS = [['US', 'United States'], ['CA', 'Canada'], ['GB', 'United Kingd
 
 /* ---------- state ---------- */
 const LS_STATE = 'mp.state.v1', LS_CACHE = 'mp.cache.v1';
-const DEFAULTS = { key: '', region: 'US', services: [], ratings: {}, ratedAt: {}, hidden: [], watchlist: [], titles: {}, setup: 0, mode: 'mine', lastBuilt: 0 };
+const DEFAULTS = { key: '', region: 'US', services: [], ratings: {}, ratedAt: {}, hidden: [], watchlist: [], unseen: [], titles: {}, setup: 0, mode: 'mine', lastBuilt: 0 };
 let S = { ...DEFAULTS, ...load(LS_STATE, {}) };
 const persist = () => save(LS_STATE, S);
 let api = S.key ? new Tmdb(S.key) : null;
@@ -87,20 +87,31 @@ async function detailsMany(ids, onStep) {
   return out.filter(Boolean);
 }
 
+// Second page of "people who liked this also liked" for movies you've rated.
+async function moreRecs(m) {
+  if (m.recs2) return m;
+  try {
+    const d = await api.get(`/movie/${m.id}/recommendations`, { page: 2, language: 'en-US' });
+    m.recs2 = (d.results || []).map(r => r.id);
+    persistCache();
+  } catch (e) { if (e.code === 'bad-key') throw e; }
+  return m;
+}
+
 async function discoverIds(rated) {
   const t = tasteSummary(rated, S.ratings);
+  const era = eraProfile(rated.filter(m => S.ratings[m.id] > 0));
   const prov = S.services.flatMap(s => s.ids);
-  const base = { watch_region: S.region, include_adult: false, language: 'en-US', 'vote_count.gte': 200 };
+  const base = { watch_region: S.region, include_adult: false, language: 'en-US', 'vote_count.gte': 300 };
+  if (era) base['primary_release_date.gte'] = `${Math.max(1940, Math.round(era.center - era.spread * 1.5))}-01-01`;
   if (prov.length) Object.assign(base, { with_watch_providers: prov.join('|'), with_watch_monetization_types: 'flatrate|free|ads' });
-  const g = t.genreIds.slice(0, 3).join('|');
-  const k = t.keywordIds.slice(0, 5).join('|');
+  const [g1, g2, g3] = t.genreIds;
   const qs = [];
-  if (g) {
-    qs.push({ ...base, with_genres: g, sort_by: 'vote_average.desc', 'vote_count.gte': 800, page: 1 });
-    qs.push({ ...base, with_genres: g, sort_by: 'vote_average.desc', 'vote_count.gte': 800, page: 2 });
-    qs.push({ ...base, with_genres: g, sort_by: 'popularity.desc', page: 1 });
-  }
-  if (k) qs.push({ ...base, with_keywords: k, sort_by: 'vote_average.desc', 'vote_count.gte': 150, page: 1 });
+  // Genre pairs (both genres at once) are much closer to a real taste than "any of these genres".
+  if (g1 && g2) qs.push({ ...base, with_genres: `${g1},${g2}`, sort_by: 'popularity.desc', page: 1 }, { ...base, with_genres: `${g1},${g2}`, sort_by: 'popularity.desc', page: 2 });
+  if (g1 && g3) qs.push({ ...base, with_genres: `${g1},${g3}`, sort_by: 'popularity.desc', page: 1 });
+  if (g1) qs.push({ ...base, with_genres: [g1, g2, g3].filter(Boolean).join('|'), sort_by: 'vote_average.desc', 'vote_count.gte': 2000, page: 1 });
+  if (t.keywordIds.length) qs.push({ ...base, with_keywords: t.keywordIds.slice(0, 6).join('|'), sort_by: 'popularity.desc', page: 1 });
   if (!qs.length) qs.push({ ...base, sort_by: 'popularity.desc', page: 1 });
   const res = await Promise.all(qs.map(q => api.get('/discover/movie', q).catch(() => ({ results: [] }))));
   return res.flatMap(r => (r.results || []).map(x => x.id));
@@ -113,13 +124,15 @@ async function buildPool() {
   try {
     const ratedIds = Object.keys(S.ratings).map(Number);
     const rated = await detailsMany(ratedIds);
+    const liked = rated.filter(m => S.ratings[m.id] > 0);
+    await Promise.all(liked.map(moreRecs));
     const exclude = new Set([...ratedIds, ...S.hidden]);
     const weight = new Map();
     const bump = (id, w) => { if (!exclude.has(id)) weight.set(id, (weight.get(id) || 0) + w); };
-    rated.filter(m => S.ratings[m.id] > 0).forEach(m => (m.recs || []).forEach((id, i) => bump(id, 1 / (1 + i / 8))));
-    (await discoverIds(rated)).forEach((id, i) => bump(id, 0.6 / (1 + i / 40)));
+    liked.forEach(m => allRecs(m).forEach((id, i) => bump(id, 1 / (1 + i / 10))));
+    (await discoverIds(rated)).forEach((id, i) => bump(id, 0.5 / (1 + i / 40)));
     S.watchlist.forEach(id => weight.set(id, 99));
-    const ids = [...weight.entries()].sort((a, b) => b[1] - a[1]).slice(0, 240).map(x => x[0]);
+    const ids = [...weight.entries()].sort((a, b) => b[1] - a[1]).slice(0, 320).map(x => x[0]);
     await detailsMany(ids, (d, t) => { pool.done = d; pool.total = t; tick(); });
     S.lastBuilt = Date.now();
     persist();
@@ -131,21 +144,23 @@ async function buildPool() {
   render();
 }
 
+let recsAll = [];
 function recompute() {
-  recs = recommend({
+  recsAll = recommend({
     movies: cache,
     ratings: S.ratings,
     hidden: new Set([...S.hidden, ...S.watchlist]),
     myBrands: myBrands(),
-    mode: S.mode,
+    mode: 'all',
     today: today(),
   });
+  recs = S.mode === 'mine' && S.services.length ? recsAll.filter(r => r.onMine) : recsAll;
 }
 
 async function expandFrom(id) {
   try {
-    const m = await details(id);
-    const ids = (m.recs || []).filter(x => !cache.has(x)).slice(0, 20);
+    const m = await moreRecs(await details(id));
+    const ids = allRecs(m).filter(x => !cache.has(x)).slice(0, 25);
     if (ids.length) { await detailsMany(ids); recompute(); }
   } catch { /* background only */ }
 }
@@ -273,9 +288,13 @@ function renderHome() {
     if (S.mode === 'mine' && hasSvc) return seg + empty('film', 'Nothing on your services yet', 'Try Everywhere, add more services, or love a few more movies.', '<button class="btn ghost" data-act="mode" data-v="all">Show everywhere</button>');
     return seg + empty('film', 'No picks yet', 'Tap refresh to look again.', '<button class="btn ghost" data-act="refresh">Refresh</button>');
   }
-  const [h, ...rest] = recs;
+  const [h, ...more] = recs;
+  const quick = quickPicks(h.movie.id);
+  const qIds = new Set(quick.map(r => r.movie.id));
+  const rest = more.filter(r => !qIds.has(r.movie.id));
   return `${seg}${pool.building ? progressHTML() : ''}${pool.error ? `<p class="note">${esc(pool.error.message)} <button class="link-btn" data-act="refresh">Try again</button></p>` : ''}
   ${heroHTML(h)}
+  ${quick.length >= 3 ? quickHTML(quick) : ''}
   <h2 class="sec-title">More picks</h2>
   <div class="grid">${rest.slice(0, shown).map(cardHTML).join('')}</div>
   ${rest.length > shown ? '<div class="more"><button class="btn ghost" data-act="more">Show more</button></div>' : ''}
@@ -293,6 +312,31 @@ function heroHTML(r) {
       <p class="why">${whyHTML(r.why)}</p>
       <div class="hero-actions">${wherePill(r)}${actsHTML(m.id)}</div>
     </div>
+  </section>`;
+}
+
+// Well-known movies close to your taste that you've probably seen: one tap teaches the app a lot.
+function quickPicks(heroId) {
+  const skip = new Set([...(S.unseen || []), heroId]);
+  return recsAll.slice(0, 150)
+    .filter(r => (r.movie.votes || 0) >= 2500 && !skip.has(r.movie.id))
+    .sort((a, b) => (b.score + 0.6 * b.fam) - (a.score + 0.6 * a.fam))
+    .slice(0, 8);
+}
+
+function quickHTML(list) {
+  return `<section class="quick" aria-labelledby="quickTitle">
+    <div class="quick-head"><h2 class="sec-title" id="quickTitle">Seen any of these?</h2>
+    <p class="muted small">Rating movies you’ve already watched is the fastest way to sharpen your picks.</p></div>
+    <div class="quick-row">${list.map(({ movie: m }) => `<article class="qr" data-card="${m.id}">
+      <button class="qr-poster" data-act="open" data-id="${m.id}" aria-label="${esc(m.title)} details">${posterImg(m, 'w185')}</button>
+      <p class="qr-t">${esc(m.title)}</p><p class="qr-y">${m.year || ''}</p>
+      <div class="qr-acts">
+        <button class="act up" data-act="like" data-id="${m.id}" aria-label="Liked ${esc(m.title)}" title="Liked it">${ic('up')}</button>
+        <button class="act down" data-act="dislike" data-id="${m.id}" aria-label="Didn't like ${esc(m.title)}" title="Didn't like it">${ic('down')}</button>
+      </div>
+      <button class="qr-skip" data-act="unseen" data-id="${m.id}">Haven’t seen</button>
+    </article>`).join('')}</div>
   </section>`;
 }
 
@@ -660,6 +704,7 @@ function onClick(e) {
       if (inSheet) { act(id, a); refreshSheet(); break; }
       leaveThen(id, () => act(id, a)); break;
     case 'hide': closeSheet(); leaveThen(id, () => act(id, 'hide')); break;
+    case 'unseen': leaveThen(id, () => { S.unseen = [...(S.unseen || []), id].slice(-500); persist(); render(); }); break;
     case 'undo': if (undoFn) { const f = undoFn; undoFn = null; $('#toast').classList.remove('show'); f(); } break;
     case 'mode': S.mode = b.dataset.v; persist(); shown = 24; recompute(); render(); break;
     case 'more': shown += 24; render(); break;
@@ -704,7 +749,10 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape' && sheetId) c
 if (S.setup >= 3) {
   recompute();
   render();
-  const stale = !S.lastBuilt || Date.now() - S.lastBuilt > 2 * 864e5 || !recs.length;
+  // Bump ENGINE_V when the picker changes so existing users get a fresh pool.
+  const ENGINE_V = 2;
+  const stale = !S.lastBuilt || Date.now() - S.lastBuilt > 2 * 864e5 || !recs.length || S.engineV !== ENGINE_V;
+  S.engineV = ENGINE_V; persist();
   if (stale) buildPool();
 } else {
   if (!api && S.setup > 0) S.setup = 0;

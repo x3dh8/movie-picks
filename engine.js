@@ -74,6 +74,31 @@ export function quality(m) {
   return Math.max(0, Math.min(1, (b - 5.6) / 2.6));
 }
 
+// 0..1: how known a movie is. ~300 votes is a deep cut, 30k+ is something everyone's heard of.
+export function familiarity(m) {
+  const v = m.votes || 0;
+  return Math.max(0, Math.min(1, (Math.log10(v + 1) - 2.5) / 2));
+}
+
+// Which years the user's loved movies come from.
+export function eraProfile(liked) {
+  const ys = liked.map(m => m.year).filter(Boolean).sort((a, b) => a - b);
+  if (!ys.length) return null;
+  const mean = ys.reduce((a, b) => a + b, 0) / ys.length;
+  const sd = Math.sqrt(ys.reduce((s, y) => s + (y - mean) ** 2, 0) / ys.length);
+  return { center: ys[Math.floor(ys.length / 2)], spread: Math.max(7, sd) };
+}
+
+// 0..1. Older than their usual era costs a lot more than newer.
+export function eraFit(year, era) {
+  if (!era || !year) return 0.5;
+  const d = year - era.center;
+  const z = d < 0 ? -d / (era.spread + 3) : d / ((era.spread + 3) * 2.5);
+  return Math.exp(-0.5 * z * z);
+}
+
+export const allRecs = m => (m.recs || []).concat(m.recs2 || []);
+
 export function availability(m, myBrands = new Set()) {
   const p = m.providers || {};
   const seen = new Set();
@@ -109,20 +134,24 @@ export function recommend({ movies, ratings, hidden = new Set(), myBrands = new 
 
   // TMDB's own "people who liked X also liked" lists act as a collaborative signal.
   const collab = new Map(), ncollab = new Map(), recBy = new Map();
-  for (const L of liked) (L.recs || []).forEach((id, i) => {
-    collab.set(id, (collab.get(id) || 0) + 1 / (1 + i / 8));
+  for (const L of liked) allRecs(L).forEach((id, i) => {
+    collab.set(id, (collab.get(id) || 0) + 1 / (1 + i / 10));
     if (!recBy.has(id)) recBy.set(id, []);
     recBy.get(id).push(L);
   });
-  for (const D of disliked) (D.recs || []).forEach((id, i) => {
-    ncollab.set(id, (ncollab.get(id) || 0) + 1 / (1 + i / 8));
+  for (const D of disliked) allRecs(D).forEach((id, i) => {
+    ncollab.set(id, (ncollab.get(id) || 0) + 1 / (1 + i / 10));
   });
+  const era = eraProfile(liked);
 
   const W = [0.55, 0.28, 0.17];
   const rows = [];
   for (const m of all) {
     if (ratings[m.id] != null || hidden.has(m.id) || m.adult) continue;
-    if (!m.release || m.release > today || (m.votes || 0) < 30) continue;
+    if (!m.release || m.release > today) continue;
+    // Deep cuts only get in when several of your favorites point at them.
+    const co = collab.get(m.id) || 0;
+    if ((m.votes || 0) < 30 || ((m.votes || 0) < 250 && co < 1.2)) continue;
     const v = V(m);
     // Nearest liked movies, not the average: someone can love both horror and rom-coms.
     const sims = liked.map(L => ({ s: cosine(v, V(L)), L })).sort((a, b) => b.s - a.s);
@@ -134,19 +163,23 @@ export function recommend({ movies, ratings, hidden = new Set(), myBrands = new 
     rows.push({
       m, v, sims, content, neg, avail,
       onMine: avail.mine.length > 0,
-      collab: 1 - Math.exp(-0.9 * (collab.get(m.id) || 0)),
-      ncollab: 1 - Math.exp(-0.9 * (ncollab.get(m.id) || 0)),
+      collab: 1 - Math.exp(-0.8 * co),
+      ncollab: 1 - Math.exp(-0.8 * (ncollab.get(m.id) || 0)),
       q: quality(m),
+      fam: familiarity(m),
+      era: eraFit(m.year, era),
     });
   }
 
+  // TMDB's "people who liked this also liked" lists come from real viewers, so they
+  // lead; trait overlap refines; era and familiarity keep picks in your lane.
   const maxC = Math.max(0.0001, ...rows.map(r => r.content));
   for (const r of rows) {
     const c = r.content / maxC, n = r.neg / maxC;
-    r.score = 0.5 * c + 0.28 * r.collab + 0.22 * r.q
+    r.score = 0.30 * c + 0.36 * r.collab + 0.10 * r.q + 0.12 * r.fam + 0.12 * r.era
       - 0.6 * Math.max(0, n - 0.5 * c)
       - 0.15 * r.ncollab
-      + (r.onMine ? 0.05 : 0);
+      + (r.onMine ? 0.04 : 0);
   }
 
   let pool = rows;
@@ -170,6 +203,7 @@ export function recommend({ movies, ratings, hidden = new Set(), myBrands = new 
   return picked.concat(tail).slice(0, limit).map(r => ({
     movie: r.m,
     score: r.score,
+    fam: r.fam,
     avail: r.avail,
     onMine: r.onMine,
     why: explain(r, recBy, idf),
