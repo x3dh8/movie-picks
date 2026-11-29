@@ -1,0 +1,712 @@
+import { recommend, tasteSummary, availability, brandKey } from './engine.js';
+import { Tmdb, trimMovie } from './api.js';
+
+/* ---------- helpers ---------- */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const IMG = (p, size = 'w342') => (p ? `https://image.tmdb.org/t/p/${size}${p}` : '');
+const load = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } };
+const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } };
+const today = () => new Date().toISOString().slice(0, 10);
+
+const ICONS = {
+  up: '<path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/>',
+  down: '<path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/>',
+  bookmark: '<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>',
+  heart: '<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/>',
+  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
+  film: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/>',
+  user: '<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+  ext: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  play: '<polygon points="6 3 20 12 6 21 6 3"/>',
+  back: '<path d="m15 18-6-6 6-6"/>',
+};
+const ic = (n, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[n]}</svg>`;
+const LOGO = '<svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a3 3 0 0 0 0 6v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3a3 3 0 0 0 0-6Z"/><path d="M15 6v2M15 11v2M15 16v2" stroke="#0b0c0e" stroke-width="1.6" stroke-linecap="round"/></svg>';
+
+const REGIONS = [['US', 'United States'], ['CA', 'Canada'], ['GB', 'United Kingdom'], ['IE', 'Ireland'], ['AU', 'Australia'], ['NZ', 'New Zealand'], ['DE', 'Germany'], ['FR', 'France'], ['ES', 'Spain'], ['IT', 'Italy'], ['NL', 'Netherlands'], ['SE', 'Sweden'], ['NO', 'Norway'], ['DK', 'Denmark'], ['FI', 'Finland'], ['MX', 'Mexico'], ['BR', 'Brazil'], ['AR', 'Argentina'], ['IN', 'India'], ['JP', 'Japan'], ['KR', 'South Korea'], ['PH', 'Philippines'], ['ZA', 'South Africa']];
+
+/* ---------- state ---------- */
+const LS_STATE = 'mp.state.v1', LS_CACHE = 'mp.cache.v1';
+const DEFAULTS = { key: '', region: 'US', services: [], ratings: {}, ratedAt: {}, hidden: [], watchlist: [], titles: {}, setup: 0, mode: 'mine', lastBuilt: 0 };
+let S = { ...DEFAULTS, ...load(LS_STATE, {}) };
+const persist = () => save(LS_STATE, S);
+let api = S.key ? new Tmdb(S.key) : null;
+
+const TTL = 7 * 864e5;
+const cache = new Map(Object.entries(load(LS_CACHE, {})).map(([k, v]) => [+k, v]));
+let cacheTimer;
+function persistCache() {
+  clearTimeout(cacheTimer);
+  cacheTimer = setTimeout(() => {
+    const keep = new Set([...Object.keys(S.ratings).map(Number), ...S.watchlist]);
+    const must = [...cache.values()].filter(m => keep.has(m.id));
+    const rest = [...cache.values()].filter(m => !keep.has(m.id)).sort((a, b) => b.at - a.at);
+    for (const n of [1200, 700, 350]) {
+      const list = must.concat(rest.slice(0, n));
+      if (save(LS_CACHE, Object.fromEntries(list.map(m => [m.id, m])))) return;
+    }
+  }, 400);
+}
+const fresh = m => m && m.region === S.region && Date.now() - m.at < TTL;
+
+let recs = [];
+const pool = { building: false, done: 0, total: 0, error: null };
+let shown = 24, sheetId = null, undoFn = null, toastTimer;
+let svcSel = null, svcAll = false, keyEdit = false, confirmReset = false;
+const providers = {};
+let popular = null, searchSeq = 0, searchTimer;
+
+const myBrands = () => new Set(S.services.map(s => s.key));
+const svcName = p => S.services.find(s => s.key === brandKey(p.name))?.name || p.name;
+const getMovie = id => cache.get(id) || S.titles[id] || null;
+
+/* ---------- data ---------- */
+const inflight = new Map();
+function details(id) {
+  const c = cache.get(id);
+  if (fresh(c)) return Promise.resolve(c);
+  if (inflight.has(id)) return inflight.get(id);
+  const p = api.get(`/movie/${id}`, { append_to_response: 'keywords,credits,watch/providers,recommendations,videos', language: 'en-US' })
+    .then(d => { const m = trimMovie(d, S.region); cache.set(id, m); persistCache(); return m; })
+    .catch(e => { if (c) return c; throw e; })
+    .finally(() => inflight.delete(id));
+  inflight.set(id, p);
+  return p;
+}
+
+async function detailsMany(ids, onStep) {
+  let done = 0;
+  const out = await Promise.all(ids.map(id => details(id)
+    .catch(e => { if (e.code === 'bad-key' || e.code === 'network') throw e; return null; })
+    .finally(() => onStep && onStep(++done, ids.length))));
+  return out.filter(Boolean);
+}
+
+async function discoverIds(rated) {
+  const t = tasteSummary(rated, S.ratings);
+  const prov = S.services.flatMap(s => s.ids);
+  const base = { watch_region: S.region, include_adult: false, language: 'en-US', 'vote_count.gte': 200 };
+  if (prov.length) Object.assign(base, { with_watch_providers: prov.join('|'), with_watch_monetization_types: 'flatrate|free|ads' });
+  const g = t.genreIds.slice(0, 3).join('|');
+  const k = t.keywordIds.slice(0, 5).join('|');
+  const qs = [];
+  if (g) {
+    qs.push({ ...base, with_genres: g, sort_by: 'vote_average.desc', 'vote_count.gte': 800, page: 1 });
+    qs.push({ ...base, with_genres: g, sort_by: 'vote_average.desc', 'vote_count.gte': 800, page: 2 });
+    qs.push({ ...base, with_genres: g, sort_by: 'popularity.desc', page: 1 });
+  }
+  if (k) qs.push({ ...base, with_keywords: k, sort_by: 'vote_average.desc', 'vote_count.gte': 150, page: 1 });
+  if (!qs.length) qs.push({ ...base, sort_by: 'popularity.desc', page: 1 });
+  const res = await Promise.all(qs.map(q => api.get('/discover/movie', q).catch(() => ({ results: [] }))));
+  return res.flatMap(r => (r.results || []).map(x => x.id));
+}
+
+async function buildPool() {
+  if (pool.building || !api) return;
+  pool.building = true; pool.error = null; pool.done = 0; pool.total = 0;
+  render();
+  try {
+    const ratedIds = Object.keys(S.ratings).map(Number);
+    const rated = await detailsMany(ratedIds);
+    const exclude = new Set([...ratedIds, ...S.hidden]);
+    const weight = new Map();
+    const bump = (id, w) => { if (!exclude.has(id)) weight.set(id, (weight.get(id) || 0) + w); };
+    rated.filter(m => S.ratings[m.id] > 0).forEach(m => (m.recs || []).forEach((id, i) => bump(id, 1 / (1 + i / 8))));
+    (await discoverIds(rated)).forEach((id, i) => bump(id, 0.6 / (1 + i / 40)));
+    S.watchlist.forEach(id => weight.set(id, 99));
+    const ids = [...weight.entries()].sort((a, b) => b[1] - a[1]).slice(0, 240).map(x => x[0]);
+    await detailsMany(ids, (d, t) => { pool.done = d; pool.total = t; tick(); });
+    S.lastBuilt = Date.now();
+    persist();
+  } catch (e) {
+    pool.error = e;
+  }
+  pool.building = false;
+  recompute();
+  render();
+}
+
+function recompute() {
+  recs = recommend({
+    movies: cache,
+    ratings: S.ratings,
+    hidden: new Set([...S.hidden, ...S.watchlist]),
+    myBrands: myBrands(),
+    mode: S.mode,
+    today: today(),
+  });
+}
+
+async function expandFrom(id) {
+  try {
+    const m = await details(id);
+    const ids = (m.recs || []).filter(x => !cache.has(x)).slice(0, 20);
+    if (ids.length) { await detailsMany(ids); recompute(); }
+  } catch { /* background only */ }
+}
+
+/* ---------- actions ---------- */
+const snap = () => JSON.stringify({ r: S.ratings, a: S.ratedAt, w: S.watchlist, h: S.hidden });
+const restore = s => { const o = JSON.parse(s); S.ratings = o.r; S.ratedAt = o.a; S.watchlist = o.w; S.hidden = o.h; };
+
+function rememberTitle(id) {
+  if (S.titles[id]) return;
+  const m = cache.get(id);
+  if (m) S.titles[id] = { id, title: m.title, year: m.year, poster: m.poster };
+}
+
+function act(id, kind) {
+  const before = snap();
+  const m = getMovie(id);
+  const t = m?.title || 'that';
+  const drop = arr => arr.filter(x => x !== id);
+  if (kind === 'like' || kind === 'dislike') {
+    S.ratings[id] = kind === 'like' ? 1 : -1;
+    S.ratedAt[id] = Date.now();
+    S.watchlist = drop(S.watchlist); S.hidden = drop(S.hidden);
+    rememberTitle(id);
+  } else if (kind === 'clear') {
+    delete S.ratings[id]; delete S.ratedAt[id];
+  } else if (kind === 'save') {
+    if (!S.watchlist.includes(id)) S.watchlist.unshift(id);
+    rememberTitle(id);
+  } else if (kind === 'unsave') {
+    S.watchlist = drop(S.watchlist);
+  } else if (kind === 'hide') {
+    if (!S.hidden.includes(id)) S.hidden.push(id);
+  }
+  persist(); recompute(); render();
+  const msg = {
+    like: `Got it. More like ${t}.`, dislike: `Got it. Less like ${t}.`, clear: 'Rating removed',
+    save: 'Added to watchlist', unsave: 'Removed from watchlist', hide: `${t} hidden`,
+  }[kind];
+  toast(msg, () => { restore(before); persist(); recompute(); render(); if (sheetId) refreshSheet(); });
+  if (kind === 'like') expandFrom(id);
+}
+
+function leaveThen(id, fn) {
+  const card = $(`[data-card="${id}"]`);
+  if (card && !card.closest('.sheet')) { card.classList.add('leaving'); setTimeout(fn, 170); } else fn();
+}
+
+function toast(msg, undo) {
+  const t = $('#toast');
+  undoFn = undo || null;
+  t.innerHTML = `<span>${esc(msg)}</span>${undo ? '<button data-act="undo">Undo</button>' : ''}`;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.classList.remove('show'); undoFn = null; }, 4500);
+}
+
+/* ---------- shared bits ---------- */
+const posterImg = (m, size = 'w342') => m.poster
+  ? `<img src="${esc(IMG(m.poster, size))}" alt="" loading="lazy" decoding="async">`
+  : `<span class="noimg">${esc(m.title)}</span>`;
+const runtime = r => (r ? `${Math.floor(r / 60)}h ${r % 60}m` : '');
+function metaLine(m, withGenres = true) {
+  const parts = [m.year, runtime(m.runtime), withGenres ? (m.genres || []).slice(0, 2).map(g => g.name).join(', ') : ''].filter(Boolean);
+  if (m.rating && m.votes) parts.push(`<span class="star">★</span> ${m.rating.toFixed(1)}`);
+  return parts.map(p => (String(p).startsWith('<span') ? p : esc(p))).join('<span class="sep">·</span>');
+}
+function whyHTML(w, short = false) {
+  if (!w) return '';
+  const b = (short ? w.because.slice(0, 1) : w.because).map(x => `<b>${esc(x.title)}</b>`);
+  let s = b.length ? `Because you liked ${b.join(' and ')}` : '';
+  if (w.trait && (!short || !s)) s += (s ? '<span class="sep">·</span>' : '') + esc(w.trait);
+  return s || 'Highly rated pick';
+}
+function wherePill(r) {
+  const a = r.avail, m = r.movie;
+  const link = esc(a.link || `https://www.themoviedb.org/movie/${m.id}/watch?locale=${S.region}`);
+  const logo = p => `<img src="${esc(IMG(p.logo, 'w92'))}" alt="">`;
+  if (a.mine.length) return `<a class="where" href="${link}" target="_blank" rel="noopener">${logo(a.mine[0])}<span>Watch on ${esc(svcName(a.mine[0]))}</span></a>`;
+  if (a.stream.length) return `<a class="where alt" href="${link}" target="_blank" rel="noopener">${logo(a.stream[0])}<span>On ${esc(a.stream[0].name)}</span></a>`;
+  if (a.rent.length || a.buy.length) return `<a class="where alt" href="${link}" target="_blank" rel="noopener"><span class="pad">Rent or buy</span></a>`;
+  return `<span class="where none">Not streaming in ${esc(S.region)}</span>`;
+}
+function actsHTML(id) {
+  const saved = S.watchlist.includes(id);
+  return `<div class="acts">
+    <button class="act up" data-act="like" data-id="${id}" aria-label="Seen it, liked it" title="Seen it, liked it">${ic('up')}</button>
+    <button class="act down" data-act="dislike" data-id="${id}" aria-label="Not for me" title="Not for me">${ic('down')}</button>
+    <button class="act save ${saved ? 'on' : ''}" data-act="save" data-id="${id}" aria-pressed="${saved}" aria-label="Watchlist" title="Save to watchlist">${ic('bookmark')}</button>
+  </div>`;
+}
+
+/* ---------- views ---------- */
+const route = () => ({ '#watchlist': 'watch', '#you': 'you', '#services': 'services', '#add': 'add' }[location.hash] || 'home');
+const TABS = [['home', '#', 'For you', 'film'], ['watch', '#watchlist', 'Watchlist', 'bookmark'], ['you', '#you', 'You', 'user']];
+
+function shell(tab, body) {
+  const nav = cls => `<nav class="${cls}" aria-label="Main">${TABS.map(([k, h, l, i]) =>
+    `<a href="${h}" ${k === tab ? 'aria-current="page"' : ''}>${cls === 'tabbar' ? ic(i) : ''}<span>${l}</span></a>`).join('')}</nav>`;
+  const refresh = tab === 'home' ? `<button class="icon-btn ${pool.building ? 'spin' : ''}" data-act="refresh" aria-label="Refresh picks" title="Refresh picks">${ic('refresh')}</button>` : '';
+  return `<header class="top"><div class="top-in"><a class="brand" href="#">${LOGO}<span>Movie Picks</span></a>${nav('tabs-top')}${refresh}</div></header>
+  <main class="wrap">${body}</main>${nav('tabbar')}`;
+}
+
+function progressHTML() {
+  const pct = pool.total ? Math.round((pool.done / pool.total) * 100) : 4;
+  const txt = pool.total ? `Finding movies for you… ${pool.done} of ${pool.total}` : 'Reading your taste…';
+  return `<div class="loading"><div class="progress"><i style="width:${pct}%"></i></div><p id="progTxt">${txt}</p></div>`;
+}
+function tick() {
+  const bar = $('.progress i'), txt = $('#progTxt');
+  if (bar) bar.style.width = `${pool.total ? Math.round((pool.done / pool.total) * 100) : 4}%`;
+  if (txt) txt.textContent = `Finding movies for you… ${pool.done} of ${pool.total}`;
+}
+
+function renderHome() {
+  const hasSvc = S.services.length > 0;
+  const seg = hasSvc ? `<div class="seg" role="group" aria-label="Show picks">${[['mine', 'On my services'], ['all', 'Everywhere']].map(([k, l]) =>
+    `<button data-act="mode" data-v="${k}" aria-pressed="${S.mode === k}">${l}</button>`).join('')}</div>` : '';
+  const loved = Object.values(S.ratings).filter(v => v > 0).length;
+  if (!loved) return `${empty('heart', 'Love a few movies first', 'Your picks are built from movies you love.', '<a class="btn primary" href="#add">Add favorites</a>')}`;
+  if (pool.error && !recs.length) return seg + errorHTML(pool.error);
+  if (!recs.length) {
+    if (pool.building) return seg + progressHTML() + skeleton(9);
+    if (S.mode === 'mine' && hasSvc) return seg + empty('film', 'Nothing on your services yet', 'Try Everywhere, add more services, or love a few more movies.', '<button class="btn ghost" data-act="mode" data-v="all">Show everywhere</button>');
+    return seg + empty('film', 'No picks yet', 'Tap refresh to look again.', '<button class="btn ghost" data-act="refresh">Refresh</button>');
+  }
+  const [h, ...rest] = recs;
+  return `${seg}${pool.building ? progressHTML() : ''}${pool.error ? `<p class="note">${esc(pool.error.message)} <button class="link-btn" data-act="refresh">Try again</button></p>` : ''}
+  ${heroHTML(h)}
+  <h2 class="sec-title">More picks</h2>
+  <div class="grid">${rest.slice(0, shown).map(cardHTML).join('')}</div>
+  ${rest.length > shown ? '<div class="more"><button class="btn ghost" data-act="more">Show more</button></div>' : ''}
+  <p class="attrib">Data from TMDB · Streaming info from JustWatch</p>`;
+}
+
+function heroHTML(r) {
+  const m = r.movie;
+  return `<section class="hero" data-card="${m.id}">
+    <button class="hero-media" data-act="open" data-id="${m.id}" aria-label="${esc(m.title)} details">${m.backdrop ? `<img src="${esc(IMG(m.backdrop, 'w1280'))}" alt="">` : posterImg(m, 'w780')}</button>
+    <div class="hero-body">
+      <p class="eyebrow">Top pick for you</p>
+      <h1><button data-act="open" data-id="${m.id}">${esc(m.title)}</button></h1>
+      <p class="meta">${metaLine(m)}</p>
+      <p class="why">${whyHTML(r.why)}</p>
+      <div class="hero-actions">${wherePill(r)}${actsHTML(m.id)}</div>
+    </div>
+  </section>`;
+}
+
+function cardHTML(r) {
+  const m = r.movie, mine = r.avail.mine[0];
+  const badge = mine ? `<span class="badge" title="${esc(svcName(mine))}"><img src="${esc(IMG(mine.logo, 'w92'))}" alt="${esc(svcName(mine))}"></span>` : '';
+  return `<article class="card" data-card="${m.id}">
+    <button class="poster" data-act="open" data-id="${m.id}" aria-label="${esc(m.title)} details">${posterImg(m)}${badge}</button>
+    <h3><button data-act="open" data-id="${m.id}">${esc(m.title)}</button></h3>
+    <p class="meta">${metaLine(m, false)}</p>
+    <p class="why">${whyHTML(r.why, true)}</p>
+    ${actsHTML(m.id)}
+  </article>`;
+}
+
+const skeleton = n => `<div class="sk-hero"></div><div class="grid">${Array.from({ length: n }, () => '<div class="card sk"><div class="poster"></div><i></i><i class="short"></i></div>').join('')}</div>`;
+const empty = (icon, title, text, cta = '') => `<div class="empty">${ic(icon)}<h2>${esc(title)}</h2><p>${esc(text)}</p>${cta}</div>`;
+function errorHTML(e) {
+  if (e.code === 'bad-key') return empty('x', 'Your TMDB key stopped working', e.message, '<a class="btn primary" href="#you">Update key</a>');
+  return empty('x', 'Couldn’t load picks', e.message || 'Something went wrong.', '<button class="btn primary" data-act="refresh">Try again</button>');
+}
+
+function renderWatch() {
+  const items = S.watchlist.map(getMovie).filter(Boolean);
+  if (!items.length) return `<h1 class="page-title">Watchlist</h1>${empty('bookmark', 'Nothing saved yet', 'Tap the bookmark on any pick to save it for later.', '<a class="btn ghost" href="#">Browse picks</a>')}`;
+  const my = myBrands();
+  const rows = items.map(m => ({ m, a: availability(m, my) })).sort((x, y) => (y.a.mine.length > 0) - (x.a.mine.length > 0));
+  return `<h1 class="page-title">Watchlist <span class="count">${items.length}</span></h1>
+  <div class="wl">${rows.map(({ m, a }) => `<article class="wl-row" data-card="${m.id}">
+    <button class="wl-poster" data-act="open" data-id="${m.id}" aria-label="${esc(m.title)} details">${posterImg(m, 'w185')}</button>
+    <div class="wl-main">
+      <h3><button data-act="open" data-id="${m.id}">${esc(m.title)}</button></h3>
+      <p class="meta">${metaLine(m)}</p>
+      ${whereSmall(a)}
+      <div class="wl-acts"><span class="small muted">Watched it?</span>
+        <button class="act up" data-act="like" data-id="${m.id}" aria-label="Watched it, liked it" title="Liked it">${ic('up')}</button>
+        <button class="act down" data-act="dislike" data-id="${m.id}" aria-label="Watched it, didn't like it" title="Didn't like it">${ic('down')}</button>
+        <button class="act" data-act="unsave" data-id="${m.id}" aria-label="Remove from watchlist" title="Remove">${ic('x')}</button>
+      </div>
+    </div>
+  </article>`).join('')}</div>`;
+}
+function whereSmall(a) {
+  if (a.mine.length) return `<p class="where-sm mine">${a.mine.slice(0, 3).map(p => `<img src="${esc(IMG(p.logo, 'w92'))}" alt="">`).join('')}<span>On ${esc(a.mine.map(svcName).slice(0, 2).join(', '))}</span></p>`;
+  if (a.stream.length) return `<p class="where-sm"><span>Streaming on ${esc(a.stream.slice(0, 2).map(p => p.name).join(', '))}</span></p>`;
+  if (a.rent.length || a.buy.length) return '<p class="where-sm"><span>Rent or buy</span></p>';
+  return '<p class="where-sm"><span>Not streaming right now</span></p>';
+}
+
+function renderYou() {
+  const ids = Object.keys(S.ratings).map(Number).sort((a, b) => (S.ratedAt[b] || 0) - (S.ratedAt[a] || 0));
+  const t = tasteSummary(ids.map(id => cache.get(id)).filter(Boolean), S.ratings);
+  const loved = ids.filter(id => S.ratings[id] > 0), nah = ids.filter(id => S.ratings[id] < 0);
+  const chips = (label, arr) => (arr.length ? `<div class="taste-row"><span class="taste-l">${label}</span><div class="chips">${arr.map(x => `<span class="chip">${esc(x)}</span>`).join('')}</div></div>` : '');
+  const strip = list => (list.length
+    ? `<div class="strip">${list.map(id => { const m = getMovie(id) || { id, title: 'Movie' };
+      return `<button class="strip-item" data-act="open" data-id="${id}"><span class="strip-poster">${posterImg(m, 'w185')}</span><span class="strip-t">${esc(m.title)}</span></button>`; }).join('')}</div>`
+    : '<p class="muted">Nothing yet.</p>');
+  const tasteRows = chips('Genres', t.genres) + chips('Themes', t.themes) + chips('Directors', t.directors);
+  return `<h1 class="page-title">Your taste</h1>
+  ${tasteRows ? `<div class="taste">${tasteRows}</div>` : '<p class="muted">Rate a few more movies and this fills in.</p>'}
+  <div class="sec-head"><h2 class="sec-title">Loved <span class="count">${loved.length}</span></h2><a class="btn ghost sm" href="#add">Add more</a></div>
+  ${strip(loved)}
+  <h2 class="sec-title">Not for me <span class="count">${nah.length}</span></h2>
+  ${strip(nah)}
+  <h2 class="sec-title">Settings</h2>
+  <div class="settings">
+    <div class="set-row"><div><p class="set-l">Streaming services</p><p class="set-v">${esc(S.services.map(s => s.name).join(', ') || 'None picked')}</p></div><a class="btn ghost sm" href="#services">Edit</a></div>
+    <div class="set-row"><div><p class="set-l">Country</p><p class="set-v">Where-to-watch info is for this country.</p></div>
+      <label class="sel sm"><span class="sr">Country</span><select id="region2">${REGIONS.map(([c, n]) => `<option value="${c}" ${c === S.region ? 'selected' : ''}>${n}</option>`).join('')}</select></label></div>
+    <div class="set-row ${keyEdit ? 'col' : ''}"><div><p class="set-l">TMDB key</p><p class="set-v">${keyEdit ? 'Paste a new key below.' : `Ends in ${esc(S.key.slice(-4))}`}</p></div>
+      ${keyEdit ? keyForm('keyForm2', 'Save key') : '<button class="btn ghost sm" data-act="key-edit">Change</button>'}</div>
+    <div class="set-row"><div><p class="set-l">Start over</p><p class="set-v">Erase your ratings, watchlist and key from this device.</p></div>
+      <button class="btn ${confirmReset ? 'danger' : 'ghost'} sm" data-act="reset">${confirmReset ? 'Tap again to erase' : 'Start over'}</button></div>
+  </div>
+  <p class="attrib">Movie data from <a href="https://www.themoviedb.org" target="_blank" rel="noopener">TMDB</a>. Streaming availability from JustWatch. This app uses the TMDB API but is not endorsed or certified by TMDB.</p>`;
+}
+
+/* ---------- setup ---------- */
+function setupHead(step) {
+  return `<div class="setup-top"><span class="brand">${LOGO}<span>Movie Picks</span></span><span class="steps" aria-label="Step ${step + 1} of 3">${[0, 1, 2].map(i => `<i class="${i <= step ? 'on' : ''}"></i>`).join('')}</span></div>`;
+}
+const editHead = title => `<div class="setup-top"><a class="back-link" href="#you">${ic('back')}<span>${esc(title)}</span></a></div>`;
+const keyForm = (id, label) => `<form id="${id}" class="keyform" novalidate>
+  <label for="${id}-in" class="lbl">TMDB API key</label>
+  <input id="${id}-in" class="field" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste your key">
+  <p class="hint">On themoviedb.org, open Settings, then API. The "API Key" or the "API Read Access Token" both work.</p>
+  <p class="err" role="alert"></p>
+  <button class="btn primary" type="submit">${label}</button></form>`;
+
+function renderSetup() {
+  if (S.setup === 0) return `<div class="setup">${setupHead(0)}<h1>Connect to TMDB</h1>
+    <p class="lead">This is where posters, movie info and streaming availability come from. Your key is only saved on this device.</p>${keyForm('keyForm', 'Continue')}</div>`;
+  if (S.setup === 1) return renderServicesPage(false);
+  return renderTastePage(false);
+}
+
+function renderServicesPage(edit) {
+  if (!svcSel) svcSel = new Set(S.services.map(s => s.key));
+  return `<div class="setup">${edit ? editHead('Streaming services') : setupHead(1)}
+  <h1>What do you subscribe to?</h1>
+  <p class="lead">Picks on these show up first. You can change this any time.</p>
+  <div class="svc-tools">
+    <label class="sel"><span class="sr">Country</span><select id="region">${REGIONS.map(([c, n]) => `<option value="${c}" ${c === S.region ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+    <label class="search sm">${ic('search')}<span class="sr">Find a service</span><input id="svcFilter" type="search" placeholder="Find a service" autocomplete="off"></label>
+  </div>
+  <div id="svcGrid" class="svc-grid"><p class="muted">Loading services…</p></div>
+  </div>
+  <div class="setup-foot"><div class="foot-in">${edit ? '' : `<button class="btn ghost" data-act="back">${ic('back')}<span class="sr">Back</span></button>`}
+    <span id="svcCount" class="count-l"></span>
+    <button class="btn primary" data-act="${edit ? 'svc-done' : 'svc-next'}">${edit ? 'Save' : 'Continue'}</button></div></div>`;
+}
+
+async function loadProviders() {
+  const region = S.region, grid = $('#svcGrid');
+  if (!grid) return;
+  if (!providers[region]) {
+    try {
+      const d = await api.get('/watch/providers/movie', { watch_region: region, language: 'en-US' });
+      const list = (d.results || []).map(p => ({ id: p.provider_id, name: p.provider_name, logo: p.logo_path, pri: (p.display_priorities || {})[region] ?? p.display_priority ?? 999 }))
+        .sort((a, b) => a.pri - b.pri);
+      const groups = new Map();
+      for (const p of list) {
+        const k = brandKey(p.name);
+        if (!groups.has(k)) groups.set(k, { key: k, name: p.name, logo: p.logo, ids: [] });
+        groups.get(k).ids.push(p.id);
+      }
+      providers[region] = [...groups.values()];
+    } catch (e) {
+      if ($('#svcGrid')) $('#svcGrid').innerHTML = `<p class="err">${esc(e.message)}</p>`;
+      return;
+    }
+  }
+  if (S.region === region) renderSvcGrid();
+}
+
+function renderSvcGrid() {
+  const grid = $('#svcGrid'), list = providers[S.region];
+  if (!grid || !list) return;
+  const f = ($('#svcFilter')?.value || '').trim().toLowerCase();
+  let show = f ? list.filter(g => g.name.toLowerCase().includes(f)) : list;
+  const cut = !f && !svcAll ? 30 : Infinity;
+  const extra = !f && !svcAll ? show.slice(cut).filter(g => svcSel.has(g.key)) : [];
+  const more = !f && !svcAll && show.length > cut;
+  show = show.slice(0, cut).concat(extra);
+  grid.innerHTML = show.map(g => { const on = svcSel.has(g.key);
+    return `<button class="svc ${on ? 'on' : ''}" data-act="svc" data-key="${esc(g.key)}" aria-pressed="${on}">
+      <span class="svc-logo"><img src="${esc(IMG(g.logo, 'w92'))}" alt=""><span class="check">${ic('check')}</span></span>
+      <span class="svc-name">${esc(g.name)}</span></button>`; }).join('')
+    + (show.length ? '' : '<p class="muted">No services match that.</p>')
+    + (more ? `<button class="btn ghost show-all" data-act="svc-all">Show all ${list.length}</button>` : '');
+  const c = $('#svcCount');
+  if (c) c.textContent = svcSel.size ? `${svcSel.size} selected` : 'Pick at least one';
+}
+
+function commitServices() {
+  const list = providers[S.region];
+  if (list) S.services = list.filter(g => svcSel.has(g.key)).map(({ key, name, logo, ids }) => ({ key, name, logo, ids }));
+  svcSel = null; svcAll = false;
+  persist();
+}
+
+function renderTastePage(edit) {
+  return `<div class="setup">${edit ? editHead('Add favorites') : setupHead(2)}
+  <h1>${edit ? 'Add more movies' : 'Movies you love'}</h1>
+  <p class="lead">Love at least 3. Marking a few you didn’t like helps a lot too.</p>
+  <div id="chosen" class="chosen"></div>
+  <label class="search">${ic('search')}<span class="sr">Search movies</span><input id="q" type="search" placeholder="Search for a movie" autocomplete="off" enterkeyhint="search"></label>
+  <h2 class="sub" id="resTitle">Popular to get you started</h2>
+  <div id="results" class="tile-grid">${Array.from({ length: 12 }, () => '<div class="tile sk"><div class="tile-poster"></div></div>').join('')}</div>
+  </div>
+  <div class="setup-foot"><div class="foot-in">${edit ? '' : `<button class="btn ghost" data-act="back">${ic('back')}<span class="sr">Back</span></button>`}
+    <span id="count" class="count-l"></span>
+    <button class="btn primary" id="finish" data-act="${edit ? 'add-done' : 'finish'}">${edit ? 'Done' : 'See my picks'}</button></div></div>`;
+}
+
+const fromResult = r => ({ id: r.id, title: r.title, year: r.release_date ? +r.release_date.slice(0, 4) : null, poster: r.poster_path || '' });
+
+function tileHTML(m) {
+  const r = S.ratings[m.id];
+  const st = r > 0 ? 'love' : r < 0 ? 'nah' : '';
+  return `<div class="tile ${st}" data-tile="${m.id}" data-title="${esc(m.title)}" data-year="${m.year || ''}" data-poster="${esc(m.poster || '')}">
+    <button class="tile-poster" data-act="love" data-id="${m.id}" aria-label="Love ${esc(m.title)}">${posterImg(m, 'w185')}<span class="tile-mark">${ic('heart')}</span></button>
+    <p class="tile-cap"><span class="t">${esc(m.title)}</span>${m.year ? `<span class="y">${m.year}</span>` : ''}</p>
+    <div class="tile-acts">
+      <button class="act love ${r > 0 ? 'on' : ''}" data-act="love" data-id="${m.id}" aria-pressed="${r > 0}" aria-label="Love it" title="Love it">${ic('heart')}</button>
+      <button class="act nah ${r < 0 ? 'on' : ''}" data-act="nah" data-id="${m.id}" aria-pressed="${r < 0}" aria-label="Didn't like it" title="Didn't like it">${ic('down')}</button>
+    </div></div>`;
+}
+
+async function loadPopular() {
+  const box = $('#results');
+  if (!box) return;
+  if (!popular) {
+    try {
+      const [tr, t1, t2] = await Promise.all([
+        api.get('/trending/movie/week', { language: 'en-US' }),
+        api.get('/movie/top_rated', { language: 'en-US', page: 1 }),
+        api.get('/movie/top_rated', { language: 'en-US', page: 2 }),
+      ]);
+      const seen = new Set();
+      popular = [...(tr.results || []), ...(t1.results || []), ...(t2.results || [])]
+        .filter(r => !r.adult && !seen.has(r.id) && seen.add(r.id)).slice(0, 48).map(fromResult);
+    } catch (e) {
+      box.innerHTML = `<p class="err">${esc(e.message)}</p>`;
+      return;
+    }
+  }
+  if ($('#q')?.value.trim()) return;
+  $('#resTitle').textContent = 'Popular to get you started';
+  box.innerHTML = popular.map(tileHTML).join('');
+}
+
+function doSearch(q) {
+  clearTimeout(searchTimer);
+  const seq = ++searchSeq;
+  if (!q.trim()) { loadPopular(); return; }
+  searchTimer = setTimeout(async () => {
+    try {
+      const d = await api.get('/search/movie', { query: q.trim(), include_adult: false, language: 'en-US' });
+      if (seq !== searchSeq) return;
+      const list = (d.results || []).filter(r => !r.adult).map(fromResult);
+      $('#resTitle').textContent = list.length ? `Results for “${q.trim()}”` : `Nothing found for “${q.trim()}”`;
+      $('#results').innerHTML = list.map(tileHTML).join('');
+    } catch (e) {
+      if (seq === searchSeq) $('#results').innerHTML = `<p class="err">${esc(e.message)}</p>`;
+    }
+  }, 280);
+}
+
+function setupRate(id, v) {
+  const tile = $(`[data-tile="${id}"]`);
+  if (tile) S.titles[id] = { id, title: tile.dataset.title, year: +tile.dataset.year || null, poster: tile.dataset.poster };
+  if (!v || S.ratings[id] === v) { delete S.ratings[id]; delete S.ratedAt[id]; }
+  else { S.ratings[id] = v; S.ratedAt[id] = Date.now(); details(id).catch(() => {}); }
+  persist();
+  $$(`[data-tile="${id}"]`).forEach(el => {
+    const d = el.dataset;
+    el.outerHTML = tileHTML({ id, title: d.title, year: +d.year || null, poster: d.poster });
+  });
+  renderChosen();
+}
+
+function renderChosen() {
+  const box = $('#chosen');
+  if (!box) return;
+  const ids = Object.keys(S.ratings).map(Number).sort((a, b) => (S.ratedAt[a] || 0) - (S.ratedAt[b] || 0));
+  box.innerHTML = ids.length ? `<div class="chips">${ids.map(id => { const m = getMovie(id) || { title: 'Movie' }; const nah = S.ratings[id] < 0;
+    return `<span class="chip ${nah ? 'nah' : 'love'}">${ic(nah ? 'down' : 'heart')}<span>${esc(m.title)}</span><button data-act="unchoose" data-id="${id}" aria-label="Remove ${esc(m.title)}">${ic('x')}</button></span>`; }).join('')}</div>` : '';
+  const loved = ids.filter(id => S.ratings[id] > 0).length, nah = ids.length - loved;
+  const c = $('#count');
+  if (c) c.textContent = loved < 3 ? `Love ${3 - loved} more` : `${loved} loved${nah ? ` · ${nah} not for me` : ''}`;
+  const f = $('#finish');
+  if (f) f.disabled = loved < 3;
+}
+
+/* ---------- sheet ---------- */
+async function openSheet(id) {
+  sheetId = id;
+  const el = $('#sheet');
+  const m = getMovie(id) || { id, title: '' };
+  el.innerHTML = sheetHTML(m, !fresh(cache.get(id)));
+  el.classList.add('open');
+  document.body.classList.add('lock');
+  $('.sheet-x', el)?.focus({ preventScroll: true });
+  try { await details(id); if (sheetId === id) refreshSheet(); }
+  catch (e) { if (sheetId === id) { const p = $('.sheet-loading', el); if (p) p.textContent = e.message; } }
+}
+function refreshSheet() {
+  const m = getMovie(sheetId);
+  if (!m) return;
+  const panel = $('.sheet-panel'), top = panel ? panel.scrollTop : 0;
+  $('#sheet').innerHTML = sheetHTML(m, false, true);
+  const p2 = $('.sheet-panel');
+  if (p2) p2.scrollTop = top;
+}
+function closeSheet() {
+  sheetId = null;
+  $('#sheet').classList.remove('open');
+  $('#sheet').innerHTML = '';
+  document.body.classList.remove('lock');
+}
+function sheetHTML(m, loading, still = false) {
+  const a = m.providers ? availability(m, myBrands()) : null;
+  const r = recs.find(x => x.movie.id === m.id);
+  const rating = S.ratings[m.id], saved = S.watchlist.includes(m.id);
+  const link = esc(a?.link || `https://www.themoviedb.org/movie/${m.id}/watch?locale=${S.region}`);
+  const logos = arr => `<ul class="provs">${arr.map(p => `<li><img src="${esc(IMG(p.logo, 'w92'))}" alt=""><span>${esc(svcName(p))}</span></li>`).join('')}</ul>`;
+  const other = a ? a.stream.filter(p => !a.mine.includes(p)) : [];
+  const seen = new Set();
+  const rentBuy = a ? [...a.rent, ...a.buy].filter(p => !seen.has(p.id) && seen.add(p.id)) : [];
+  const pill = (act, icon, label, cls = '') => `<button class="pill ${cls}" data-act="${act}" data-id="${m.id}">${ic(icon)}<span>${label}</span></button>`;
+  return `<div class="sheet-bg" data-act="close"></div>
+  <div class="sheet-panel ${still ? 'still' : ''}" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+    <button class="icon-btn sheet-x" data-act="close" aria-label="Close">${ic('x')}</button>
+    <div class="sheet-hero">${m.backdrop ? `<img src="${esc(IMG(m.backdrop, 'w780'))}" alt="">` : ''}</div>
+    <div class="sheet-body">
+      <div class="sheet-head"><div class="sheet-poster">${posterImg(m, 'w185')}</div>
+        <div><h2 id="sheetTitle">${esc(m.title)}</h2><p class="meta">${metaLine(m)}</p>
+        ${m.directors?.length ? `<p class="meta">Directed by ${esc(m.directors.map(d => d.name).join(', '))}</p>` : ''}</div></div>
+      ${r ? `<p class="why">${whyHTML(r.why)}</p>` : ''}
+      <div class="sheet-acts">
+        ${pill(saved ? 'unsave' : 'save', saved ? 'check' : 'bookmark', saved ? 'On watchlist' : 'Watchlist', saved ? 'on' : '')}
+        ${pill(rating > 0 ? 'clear' : 'like', 'up', 'Liked it', rating > 0 ? 'on good' : '')}
+        ${pill(rating < 0 ? 'clear' : 'dislike', 'down', 'Not for me', rating < 0 ? 'on bad' : '')}
+        ${m.trailer ? `<a class="pill" href="https://www.youtube.com/watch?v=${esc(m.trailer)}" target="_blank" rel="noopener">${ic('play')}<span>Trailer</span></a>` : ''}
+      </div>
+      ${loading ? '<p class="muted sheet-loading">Loading details…</p>' : ''}
+      ${m.overview ? `<p class="overview">${esc(m.overview)}</p>` : ''}
+      ${a ? `<h3 class="sheet-h">Where to watch</h3>
+        ${a.mine.length ? `<p class="prov-l">On your services</p>${logos(a.mine)}` : ''}
+        ${other.length ? `<p class="prov-l">${a.mine.length ? 'Also streaming on' : 'Streaming on'}</p>${logos(other)}` : ''}
+        ${rentBuy.length ? `<p class="prov-l">Rent or buy</p>${logos(rentBuy.slice(0, 6))}` : ''}
+        ${!a.stream.length && !rentBuy.length ? '<p class="muted">Not available to stream in your country right now.</p>' : ''}
+        <a class="text-link" href="${link}" target="_blank" rel="noopener">See all options ${ic('ext')}</a>` : ''}
+      ${m.cast?.length ? `<p class="meta cast">Starring ${esc(m.cast.slice(0, 4).map(c => c.name).join(', '))}</p>` : ''}
+      ${!rating && !saved && !loading ? `<button class="link-btn hide-btn" data-act="hide" data-id="${m.id}">Hide this movie</button>` : ''}
+    </div>
+  </div>`;
+}
+
+/* ---------- render + events ---------- */
+function render() {
+  const r = route();
+  let html;
+  if (S.setup < 3) html = renderSetup();
+  else if (r === 'services') html = renderServicesPage(true);
+  else if (r === 'add') html = renderTastePage(true);
+  else html = shell(r, r === 'watch' ? renderWatch() : r === 'you' ? renderYou() : renderHome());
+  $('#app').innerHTML = html;
+  const services = S.setup === 1 || (S.setup >= 3 && r === 'services');
+  const taste = S.setup === 2 || (S.setup >= 3 && r === 'add');
+  if (services) loadProviders();
+  if (taste) { renderChosen(); loadPopular(); }
+}
+
+async function checkKey(form) {
+  const input = $('input', form), err = $('.err', form), btn = $('button[type=submit]', form);
+  const val = input.value.trim();
+  if (!val) { err.textContent = 'Paste your key first.'; input.focus(); return; }
+  btn.disabled = true; btn.textContent = 'Checking…'; err.textContent = '';
+  try {
+    const t = new Tmdb(val);
+    await t.get('/configuration');
+    S.key = val; api = t; persist();
+    if (S.setup === 0) { S.setup = 1; persist(); render(); window.scrollTo(0, 0); }
+    else { keyEdit = false; render(); toast('Key saved'); if (pool.error) buildPool(); }
+  } catch (e) {
+    err.textContent = e.code === 'bad-key' ? 'TMDB didn’t accept that key. Make sure you copied the whole thing.' : e.message;
+    btn.disabled = false; btn.textContent = form.id === 'keyForm' ? 'Continue' : 'Save key';
+  }
+}
+
+function onClick(e) {
+  const b = e.target.closest('[data-act]');
+  if (!b) { if (confirmReset && route() === 'you') { confirmReset = false; render(); } return; }
+  const a = b.dataset.act, id = +b.dataset.id || 0;
+  const inSheet = !!b.closest('.sheet');
+  if (a !== 'reset' && confirmReset) confirmReset = false;
+  switch (a) {
+    case 'open': openSheet(id); break;
+    case 'close': closeSheet(); break;
+    case 'like': case 'dislike': case 'save': case 'unsave': case 'clear':
+      if (a === 'save' && S.watchlist.includes(id)) { leaveThen(id, () => act(id, 'unsave')); break; }
+      if (inSheet) { act(id, a); refreshSheet(); break; }
+      leaveThen(id, () => act(id, a)); break;
+    case 'hide': closeSheet(); leaveThen(id, () => act(id, 'hide')); break;
+    case 'undo': if (undoFn) { const f = undoFn; undoFn = null; $('#toast').classList.remove('show'); f(); } break;
+    case 'mode': S.mode = b.dataset.v; persist(); shown = 24; recompute(); render(); break;
+    case 'more': shown += 24; render(); break;
+    case 'refresh': buildPool(); break;
+    case 'love': setupRate(id, 1); break;
+    case 'nah': setupRate(id, -1); break;
+    case 'unchoose': setupRate(id, 0); break;
+    case 'svc': { const k = b.dataset.key; svcSel.has(k) ? svcSel.delete(k) : svcSel.add(k); renderSvcGrid(); break; }
+    case 'svc-all': svcAll = true; renderSvcGrid(); break;
+    case 'back': S.setup = Math.max(0, S.setup - 1); svcSel = null; persist(); render(); window.scrollTo(0, 0); break;
+    case 'svc-next': commitServices(); S.setup = 2; persist(); render(); window.scrollTo(0, 0); break;
+    case 'svc-done': { const changed = S.lastRegion !== S.region; commitServices(); S.lastRegion = S.region; persist(); location.hash = '#you'; recompute(); if (changed) buildPool(); break; }
+    case 'finish': S.setup = 3; S.lastRegion = S.region; persist(); history.replaceState(null, '', location.pathname); render(); window.scrollTo(0, 0); buildPool(); break;
+    case 'add-done': location.hash = ''; buildPool(); break;
+    case 'key-edit': keyEdit = true; render(); $('#keyForm2-in')?.focus(); break;
+    case 'reset':
+      if (!confirmReset) { confirmReset = true; render(); break; }
+      try { localStorage.removeItem(LS_STATE); localStorage.removeItem(LS_CACHE); } catch { /* ignore */ }
+      location.hash = ''; location.reload(); break;
+  }
+}
+
+function onInput(e) {
+  if (e.target.id === 'q') doSearch(e.target.value);
+  if (e.target.id === 'svcFilter') renderSvcGrid();
+}
+function onChange(e) {
+  if (e.target.id === 'region') { S.region = e.target.value; persist(); $('#svcGrid').innerHTML = '<p class="muted">Loading services…</p>'; loadProviders(); }
+  if (e.target.id === 'region2') { S.region = e.target.value; S.lastRegion = S.region; persist(); toast('Updating where-to-watch…'); buildPool(); }
+}
+function onSubmit(e) {
+  if (e.target.classList.contains('keyform')) { e.preventDefault(); checkKey(e.target); }
+}
+
+window.addEventListener('hashchange', () => { closeSheet(); confirmReset = false; render(); window.scrollTo(0, 0); });
+document.addEventListener('click', onClick);
+document.addEventListener('input', onInput);
+document.addEventListener('change', onChange);
+document.addEventListener('submit', onSubmit);
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && sheetId) closeSheet(); });
+
+if (S.setup >= 3) {
+  recompute();
+  render();
+  const stale = !S.lastBuilt || Date.now() - S.lastBuilt > 2 * 864e5 || !recs.length;
+  if (stale) buildPool();
+} else {
+  if (!api && S.setup > 0) S.setup = 0;
+  render();
+}
