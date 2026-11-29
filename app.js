@@ -1,6 +1,7 @@
 import { recommend, tasteSummary, availability, brandKey, eraProfile, allRecs } from './engine.js';
 
 import { Tmdb, trimMovie } from './api.js';
+import { TREE, treePath, treeConstraints } from './finder-tree.js';
 
 /* ---------- helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -790,15 +791,17 @@ const finder = { step: 0, answers: {}, results: null, loading: false, done: 0, t
 
 function finderQuestions() {
   const year = new Date().getFullYear();
-  const qs = [
-    { k: 'mood', q: 'What are you in the mood for?', opts: [
-      { v: 'fun', l: 'Something fun and light', s: 'Comedy, animation, feel-good', g: [35, 16, 10751] },
-      { v: 'tense', l: 'Edge of my seat', s: 'Thrillers, crime, action', g: [53, 80, 28] },
-      { v: 'think', l: 'Something that makes me think', s: 'Sci-fi, mysteries, big ideas', g: [878, 9648] },
-      { v: 'scary', l: 'Scare me', s: 'Horror', g: [27] },
-      { v: 'feel', l: 'Something that hits me in the feels', s: 'Drama, romance', g: [18, 10749] },
-      { v: 'epic', l: 'A big adventure', s: 'Adventure, fantasy, action', g: [12, 14, 28] },
-    ] },
+  const A = finder.answers;
+  const qs = [{ k: 't0', q: 'What kind of movie?', opts: TREE, tree: true }];
+  const path = treePath(A);
+  path.forEach((o, i) => { if (o.sub) qs.push({ k: 't' + (i + 1), q: o.sub.q, opts: o.sub.opts, tree: true }); });
+  if (!treeConstraints(path).noTone) qs.push({ k: 'tone', q: 'What’s the vibe?', opts: [
+    { v: 'fun', l: 'Fun & over-the-top', s: 'Popcorn movie, don’t take it seriously' },
+    { v: 'serious', l: 'Serious & intense', s: 'Grounded, high stakes' },
+    { v: 'dark', l: 'Dark & gritty', s: 'Brutal, bleak, no happy ending needed' },
+    { v: 'any', l: 'Doesn’t matter' },
+  ] });
+  qs.push(
     { k: 'who', q: 'Who’s watching?', opts: [
       { v: 'solo', l: 'Just me' }, { v: 'date', l: 'Date night' }, { v: 'friends', l: 'Friends' },
       { v: 'family', l: 'Family with kids', s: 'Rated PG or lower' },
@@ -812,13 +815,32 @@ function finderQuestions() {
     { k: 'vibe', q: 'Play it safe or try something different?', opts: [
       { v: 'safe', l: 'Like what I usually love' }, { v: 'new', l: 'Surprise me a little', s: 'Still your taste, just less obvious' },
     ] },
-  ];
+  );
   if (S.services.length) qs.push({ k: 'where', q: 'Where should it be?', opts: [
     { v: 'mine', l: 'On my services', s: S.services.map(x => x.name).join(', ') }, { v: 'any', l: 'Anywhere', s: 'I don’t mind renting' },
   ] });
   return qs;
 }
 const fAnswer = k => finderQuestions().find(q => q.k === k)?.opts.find(o => o.v === finder.answers[k]) || {};
+
+// Turn keyword names ("time travel") into TMDB keyword ids, remembered on this device.
+async function keywordIds(names) {
+  S.kw = S.kw || {};
+  let changed = false;
+  const ids = await Promise.all(names.map(async n => {
+    if (n in S.kw) return S.kw[n];
+    try {
+      const d = await api.get('/search/keyword', { query: n });
+      const list = d.results || [], low = n.toLowerCase();
+      const hit = list.find(k => k.name.toLowerCase() === low) || list.find(k => k.name.toLowerCase().includes(low));
+      S.kw[n] = hit ? hit.id : null;
+      changed = true;
+      return S.kw[n];
+    } catch (e) { if (e.code === 'bad-key') throw e; return null; }
+  }));
+  if (changed) persist();
+  return [...new Set(ids.filter(Boolean))];
+}
 
 function openFinder(fresh) {
   if (fresh) Object.assign(finder, { step: 0, answers: {}, results: null, loading: false, error: null, shown: 6, opened: false });
@@ -843,7 +865,8 @@ function renderFinder() {
     body = `<div class="f-top">${i > 0 ? `<button class="f-back" data-act="f-back">${ic('back')}<span>Back</span></button>` : '<span></span>'}<span class="f-step">${i + 1} of ${qs.length}</span></div>
       <div class="f-bar"><i style="width:${(i / qs.length) * 100}%"></i></div>
       <h2 id="fTitle">${esc(q.q)}</h2>
-      <div class="f-opts">${q.opts.map(o => `<button class="f-opt ${finder.answers[q.k] === o.v ? 'on' : ''}" data-act="f-opt" data-v="${o.v}"><span class="f-l">${esc(o.l)}</span>${o.s ? `<span class="f-s">${esc(o.s)}</span>` : ''}</button>`).join('')}</div>`;
+      <div class="f-opts">${q.opts.map(o => `<button class="f-opt ${finder.answers[q.k] === o.v ? 'on' : ''}" data-act="f-opt" data-v="${o.v}"><span class="f-l">${esc(o.l)}${o.sub ? `<span class="f-more">${ic('next')}</span>` : ''}</span>${o.s ? `<span class="f-s">${esc(o.s)}</span>` : ''}</button>`).join('')}</div>
+      ${finder.answers.t0 && i >= 1 ? '<button class="link-btn f-now" data-act="f-run">Skip the rest and show me picks</button>' : ''}`;
   }
   el.innerHTML = `<div class="sheet-bg" data-act="close"></div>
   <div class="sheet-panel finder-panel ${still}" role="dialog" aria-modal="true" aria-labelledby="fTitle">
@@ -855,59 +878,92 @@ function renderFinder() {
 function finderResultsHTML() {
   const head = `<div class="f-top"><button class="f-back" data-act="f-restart">${ic('back')}<span>Change answers</span></button><span></span></div>`;
   if (finder.error) return `${head}<h2 id="fTitle">Couldn’t load movies</h2><p class="muted">${esc(finder.error.message)}</p><button class="btn primary" data-act="f-run">Try again</button>`;
-  const summary = ['mood', 'who', 'len', 'era'].map(k => fAnswer(k).l).filter(Boolean).join(' · ');
+  const path = treePath(finder.answers).filter(o => o.v !== 'any' || !o.sub);
+  const summary = [...path.map(o => o.l), ...['tone', 'who', 'len', 'era'].map(k => finder.answers[k] && finder.answers[k] !== 'any' ? fAnswer(k).l : '')].filter(Boolean).join(' · ');
   const vis = finder.results.filter(r => S.ratings[r.movie.id] == null && !S.hidden.includes(r.movie.id));
   if (!vis.length) {
     return `${head}<h2 id="fTitle">Nothing matched all of that</h2><p class="muted">${esc(summary)}</p>
       <div class="empty-acts left">${finder.answers.where === 'mine' ? '<button class="btn primary" data-act="f-anywhere">Look everywhere</button>' : ''}<button class="btn ghost" data-act="f-restart">Change answers</button></div>`;
   }
   const [top, ...rest] = vis, m = top.movie;
-  const row = r => { const x = r.movie; return `<article class="wl-row" data-card="${x.id}">
+  const firstClose = rest.findIndex(r => r.close);
+  const row = (r, i) => { const x = r.movie; return `${i === firstClose ? `<h3 class="sheet-h close-h">Close matches<span class="muted small"> Not exactly what you picked, but near it</span></h3>` : ''}<article class="wl-row" data-card="${x.id}">
     <button class="wl-poster" data-act="open" data-id="${x.id}" aria-label="${esc(x.title)} details">${posterImg(x, 'w185')}</button>
     <div class="wl-main"><h3><button data-act="open" data-id="${x.id}">${esc(x.title)}</button></h3>
       <p class="meta">${metaLine(x)}</p><p class="why small">${whyHTML(r.why, true)}</p>${whereSmall(r.avail)}${actsHTML(x.id)}</div></article>`; };
-  return `${head}<h2 id="fTitle">Watch this tonight</h2><p class="muted small f-sum">${esc(summary)}</p>
+  return `${head}<h2 id="fTitle">${top.close ? 'Closest match we found' : 'Watch this tonight'}</h2><p class="muted small f-sum">${esc(summary)}</p>
     <article class="f-pick" data-card="${m.id}">
       <button class="f-poster" data-act="open" data-id="${m.id}" aria-label="${esc(m.title)} details">${posterImg(m, 'w342')}</button>
       <div class="f-info"><h3><button data-act="open" data-id="${m.id}">${esc(m.title)}</button></h3>
         <p class="meta">${metaLine(m)}</p><p class="why">${whyHTML(top.why)}</p>
         <div class="f-acts">${wherePill(top)}${actsHTML(m.id)}</div></div>
     </article>
-    ${rest.length ? `<h3 class="sheet-h">Also good picks</h3><div class="wl">${rest.slice(0, finder.shown).map(row).join('')}</div>` : ''}
+    ${rest.length && firstClose !== 0 ? `<h3 class="sheet-h">Also good picks</h3>` : ''}${rest.length ? `<div class="wl">${rest.slice(0, finder.shown).map(row).join('')}</div>` : ''}
     ${rest.length > finder.shown ? '<div class="more"><button class="btn ghost" data-act="f-more">Show more</button></div>' : ''}`;
 }
 
+const LIGHT_G = [35, 12, 10751, 16], NOT_SERIOUS_G = [35, 10751, 16];
+const DARK_KW = /dark|gritty|brutal|violence|revenge|bleak|nihilis|neo-noir|grim|torture|disturbing/i;
+const genreIdsOf = m => (m.genres || []).map(g => g.id);
+
 async function runFinder() {
-  const A = finder.answers, mood = fAnswer('mood'), len = fAnswer('len'), era = fAnswer('era');
+  const A = finder.answers, len = fAnswer('len'), era = fAnswer('era');
+  const path = treePath(A), c = treeConstraints(path);
+  const tone = c.tone || (A.tone && A.tone !== 'any' ? A.tone : null);
   const family = A.who === 'family';
   Object.assign(finder, { loading: true, done: 0, total: 0, error: null, results: null, shown: 6 });
   renderFinder();
   try {
-    const base = { include_adult: false, language: 'en-US', watch_region: S.region, with_genres: mood.g.join('|'), 'vote_count.gte': 150, 'with_runtime.gte': 70 };
+    const kwIds = c.kw.length ? await keywordIds(c.kw) : [];
+    const g = c.g.length ? c.g : c.topG;
+    const base = { include_adult: false, language: 'en-US', watch_region: S.region, 'vote_count.gte': 100, 'with_runtime.gte': 70 };
+    if (g.length) base.with_genres = g.join('|');
+    if (c.lang) base.with_original_language = c.lang;
     if (len.max) base['with_runtime.lte'] = len.max;
     if (era.from) base['primary_release_date.gte'] = `${era.from}-01-01`;
     if (family) Object.assign(base, { certification_country: 'US', 'certification.lte': 'PG', without_genres: '27' });
+    if (tone === 'serious' || tone === 'dark') base.without_genres = [base.without_genres, ...NOT_SERIOUS_G].filter(Boolean).join(',');
     if (A.where === 'mine') Object.assign(base, { with_watch_providers: S.services.flatMap(x => x.ids).join('|'), with_watch_monetization_types: 'flatrate|free|ads' });
-    const qs = [1, 2, 3].map(page => ({ ...base, sort_by: 'popularity.desc', page }))
-      .concat([1, 2].map(page => ({ ...base, sort_by: 'vote_average.desc', 'vote_count.gte': 800, page })));
+    const pages = (q, n, sort, extra = {}) => Array.from({ length: n }, (_, i) => ({ ...q, ...extra, sort_by: sort, page: i + 1 }));
+    // Specific matches (keywords) first, then the wider genre for "close matches".
+    const strictQ = kwIds.length ? { ...base, with_keywords: kwIds.join('|') } : base;
+    const qs = [...pages(strictQ, 3, 'popularity.desc'), ...pages(strictQ, 2, 'vote_average.desc', { 'vote_count.gte': 400 })];
+    if (kwIds.length) qs.push(...pages(base, 2, 'popularity.desc'));
     const res = await Promise.all(qs.map(q => api.get('/discover/movie', q).catch(e => { if (e.code === 'bad-key') throw e; return { results: [] }; })));
     const found = [...new Set(res.flatMap(r => (r.results || []).map(x => x.id)))];
-    await detailsMany(found.slice(0, 140), (d, t) => {
+    await detailsMany(found.slice(0, 160), (d, t) => {
       finder.done = d; finder.total = t;
       const bar = $('.f-loading .progress i'); if (bar) bar.style.width = `${Math.round((d / t) * 100)}%`;
     });
+
     const allowed = family ? new Set(found) : null;
-    const ok = m => (!len.max || !m.runtime || m.runtime <= len.max + 5)
+    const basics = m => (!len.max || !m.runtime || m.runtime <= len.max + 5)
       && (!era.from || (m.year || 0) >= era.from)
-      && (!allowed || allowed.has(m.id));
-    let list = recommend({
+      && (!allowed || allowed.has(m.id))
+      && (!c.lang || m.lang === c.lang)
+      && (!(tone === 'serious' || tone === 'dark') || !genreIdsOf(m).some(x => NOT_SERIOUS_G.includes(x)));
+    const kwSet = new Set(kwIds);
+    const strictOk = m => basics(m) && (!kwSet.size || (m.keywords || []).some(k => kwSet.has(k.id)));
+    const boost = m => {
+      let b = 0;
+      if (tone === 'fun' && genreIdsOf(m).some(x => LIGHT_G.includes(x))) b += 0.12;
+      if (tone === 'dark' && (m.keywords || []).some(k => DARK_KW.test(k.name))) b += 0.1;
+      if (kwSet.size) b += 0.04 * Math.min(3, (m.keywords || []).filter(k => kwSet.has(k.id)).length);
+      return b;
+    };
+    const opts = {
       movies: cache, ratings: S.ratings, hidden: new Set(S.hidden), myBrands: myBrands(), mode: 'all', today: today(),
-      soft: Object.fromEntries(S.watchlist.map(id => [id, 0.5])),
-      focusGenres: mood.g, filter: ok,
+      soft: Object.fromEntries(S.watchlist.map(id => [id, 0.5])), focusGenres: g, boost,
       tune: { explore: A.vibe === 'new', famBoost: A.who === 'friends' || A.who === 'date' ? 0.06 : 0 },
-    });
-    if (A.where === 'mine') list = list.filter(r => r.onMine);
-    finder.results = list.slice(0, 40);
+    };
+    const onWhere = list => (A.where === 'mine' ? list.filter(r => r.onMine) : list);
+    let list = onWhere(recommend({ ...opts, filter: strictOk })).slice(0, 40);
+    if (list.length < 8 && kwSet.size) {
+      const have = new Set(list.map(r => r.movie.id));
+      const close = onWhere(recommend({ ...opts, filter: basics })).filter(r => !have.has(r.movie.id)).slice(0, 30 - list.length);
+      list = list.concat(close.map(r => ({ ...r, close: true })));
+    }
+    finder.results = list;
   } catch (e) {
     finder.error = e;
   }
@@ -1045,9 +1101,15 @@ function onClick(e) {
     case 'genres': openGenres(); break;
     case 'finder': openFinder(true); break;
     case 'f-opt': {
+      const q = finderQuestions()[finder.step];
+      if (q.tree && finder.answers[q.k] !== b.dataset.v) {
+        // A different branch: forget the follow-up answers that belonged to the old one.
+        const d = +q.k.slice(1);
+        Object.keys(finder.answers).forEach(k => { if ((k[0] === 't' && +k.slice(1) > d) || k === 'tone') delete finder.answers[k]; });
+      }
+      finder.answers[q.k] = b.dataset.v;
       const qs = finderQuestions();
-      finder.answers[qs[finder.step].k] = b.dataset.v;
-      if (finder.step < qs.length - 1) { finder.step++; renderFinder(); } else runFinder();
+      if (finder.step < qs.length - 1) { finder.step++; renderFinder(); $('.finder-panel')?.scrollTo(0, 0); } else runFinder();
       break;
     }
     case 'f-back': finder.step = Math.max(0, finder.step - 1); renderFinder(); break;

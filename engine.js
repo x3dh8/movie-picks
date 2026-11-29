@@ -119,7 +119,7 @@ const hasGenre = (m, gs) => (m.genres || []).some(x => gs.includes(x.id));
 // soft: extra weak signals, id -> weight (e.g. watchlist saves = 0.5, a half-like).
 // focusGenre / focusGenres: only rank movies in these genres, leaning on the user's likes inside them.
 // filter: extra yes/no test per movie (runtime, year...). tune: { explore, famBoost } for the finder.
-export function recommend({ movies, ratings, hidden = new Set(), myBrands = new Set(), mode = 'mine', today = '9999-12-31', limit = 400, soft = {}, focusGenre = null, focusGenres = null, filter = null, tune = {} }) {
+export function recommend({ movies, ratings, hidden = new Set(), myBrands = new Set(), mode = 'mine', today = '9999-12-31', limit = 400, soft = {}, focusGenre = null, focusGenres = null, filter = null, boost = null, tune = {} }) {
   const fg = focusGenres && focusGenres.length ? focusGenres : focusGenre ? [focusGenre] : null;
   const all = [...movies.values()];
   const liked = [], disliked = [];
@@ -204,7 +204,8 @@ export function recommend({ movies, ratings, hidden = new Set(), myBrands = new 
       : 0.30 * c + 0.36 * r.collab + 0.10 * r.q + (0.12 + fb) * r.fam + 0.12 * r.era
       - 0.6 * Math.max(0, n - 0.5 * c)
       - 0.25 * r.ncollab
-      + (r.onMine ? 0.04 : 0);
+      + (r.onMine ? 0.04 : 0)
+      + (boost ? boost(r.m) : 0);
   }
 
   let pool = rows;

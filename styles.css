@@ -384,3 +384,7 @@ h1, h2, h3, p { margin: 0; }
 .empty-acts.left { justify-content: flex-start; }
 @media (max-width: 420px) { .f-pick { grid-template-columns: 96px minmax(0, 1fr); gap: 12px; } .f-info h3 { font-size: 18px; } }
 @media (min-width: 760px) { .finder-body { padding: 28px 32px 8px; } }
+.f-l { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.f-more .ic { width: 16px; height: 16px; color: var(--dim); }
+.f-now { justify-self: center; margin-top: 4px; }
+.close-h { display: grid; gap: 2px; margin-top: 18px; }
