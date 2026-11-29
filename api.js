@@ -40,7 +40,12 @@ export class Tmdb {
     for (let attempt = 0; attempt < 4; attempt++) {
       let r;
       try {
-        r = await this.slot(() => this.fetch(u.toString(), { headers }));
+        r = await this.slot(async () => {
+          // Never let one stuck request freeze the whole page.
+          const ctl = new AbortController();
+          const t = setTimeout(() => ctl.abort(), 15000);
+          try { return await this.fetch(u.toString(), { headers, signal: ctl.signal }); } finally { clearTimeout(t); }
+        });
       } catch {
         if (attempt === 3) throw new ApiError('network', "Couldn't reach TMDB. Check your connection and try again.");
         await sleep(500 * (attempt + 1));
