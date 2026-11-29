@@ -114,11 +114,13 @@ export function availability(m, myBrands = new Set()) {
 
 const NOISE_KW = /^based on|^sequel$|^remake$|^woman director$/;
 
-const hasGenre = (m, g) => (m.genres || []).some(x => x.id === g);
+const hasGenre = (m, gs) => (m.genres || []).some(x => gs.includes(x.id));
 
 // soft: extra weak signals, id -> weight (e.g. watchlist saves = 0.5, a half-like).
-// focusGenre: only rank movies in this genre, leaning on the user's likes inside it.
-export function recommend({ movies, ratings, hidden = new Set(), myBrands = new Set(), mode = 'mine', today = '9999-12-31', limit = 400, soft = {}, focusGenre = null }) {
+// focusGenre / focusGenres: only rank movies in these genres, leaning on the user's likes inside them.
+// filter: extra yes/no test per movie (runtime, year...). tune: { explore, famBoost } for the finder.
+export function recommend({ movies, ratings, hidden = new Set(), myBrands = new Set(), mode = 'mine', today = '9999-12-31', limit = 400, soft = {}, focusGenre = null, focusGenres = null, filter = null, tune = {} }) {
+  const fg = focusGenres && focusGenres.length ? focusGenres : focusGenre ? [focusGenre] : null;
   const all = [...movies.values()];
   const liked = [], disliked = [];
   for (const m of all) {
@@ -139,15 +141,15 @@ export function recommend({ movies, ratings, hidden = new Set(), myBrands = new 
 
   // In a genre, the favorites from that genre are the ones that matter for similarity.
   let simBase = liked;
-  if (focusGenre) {
-    const inG = liked.filter(x => hasGenre(x.m, focusGenre));
+  if (fg) {
+    const inG = liked.filter(x => hasGenre(x.m, fg));
     if (inG.filter(x => x.w >= 1).length >= 2) simBase = inG;
   }
 
   // TMDB's own "people who liked X also liked" lists act as a collaborative signal.
   const collab = new Map(), ncollab = new Map(), recBy = new Map();
   for (const { m: L, w } of liked) {
-    const gw = focusGenre && !hasGenre(L, focusGenre) ? 0.5 : 1;
+    const gw = fg && !hasGenre(L, fg) ? 0.5 : 1;
     allRecs(L).forEach((id, i) => {
       collab.set(id, (collab.get(id) || 0) + (w * gw) / (1 + i / 10));
       if (w >= 1) {
@@ -166,7 +168,8 @@ export function recommend({ movies, ratings, hidden = new Set(), myBrands = new 
   for (const m of all) {
     if (ratings[m.id] != null || hidden.has(m.id) || m.adult) continue;
     if (!m.release || m.release > today) continue;
-    if (focusGenre && !hasGenre(m, focusGenre)) continue;
+    if (fg && !hasGenre(m, fg)) continue;
+    if (filter && !filter(m)) continue;
     // Deep cuts only get in when several of your favorites point at them.
     const co = collab.get(m.id) || 0;
     if ((m.votes || 0) < 30 || ((m.votes || 0) < 250 && co < 1.2)) continue;
@@ -194,7 +197,11 @@ export function recommend({ movies, ratings, hidden = new Set(), myBrands = new 
   const maxC = Math.max(0.0001, ...rows.map(r => r.content));
   for (const r of rows) {
     const c = r.content / maxC, n = r.neg / maxC;
-    r.score = 0.30 * c + 0.36 * r.collab + 0.10 * r.q + 0.12 * r.fam + 0.12 * r.era
+    const fb = tune.famBoost || 0;
+    r.score = tune.explore
+      // "Surprise me": less weight on look-alikes, more on acclaim and variety.
+      ? 0.16 * c + 0.26 * r.collab + 0.30 * r.q + (0.08 + fb) * r.fam + 0.08 * r.era
+      : 0.30 * c + 0.36 * r.collab + 0.10 * r.q + (0.12 + fb) * r.fam + 0.12 * r.era
       - 0.6 * Math.max(0, n - 0.5 * c)
       - 0.25 * r.ncollab
       + (r.onMine ? 0.04 : 0);
@@ -212,7 +219,7 @@ export function recommend({ movies, ratings, hidden = new Set(), myBrands = new 
     head.forEach((r, i) => {
       let red = 0;
       for (const p of recent) red = Math.max(red, cosine(r.v, p.v));
-      const val = r.score - 0.15 * red;
+      const val = r.score - (tune.explore ? 0.3 : 0.15) * red;
       if (val > bv) { bv = val; bi = i; }
     });
     picked.push(head.splice(bi, 1)[0]);

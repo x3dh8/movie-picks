@@ -27,6 +27,7 @@ const ICONS = {
   back: '<path d="m15 18-6-6 6-6"/>',
   grid: '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>',
   chev: '<path d="m6 9 6 6 6-6"/>',
+  next: '<path d="m9 18 6-6-6-6"/>',
 };
 const ic = (n, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[n]}</svg>`;
 const LOGO = '<svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a3 3 0 0 0 0 6v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3a3 3 0 0 0 0-6Z"/><path d="M15 6v2M15 11v2M15 16v2" stroke="#0b0c0e" stroke-width="1.6" stroke-linecap="round"/></svg>';
@@ -40,23 +41,113 @@ const REGIONS = [['US', 'United States'], ['CA', 'Canada'], ['GB', 'United Kingd
 const LS_STATE = 'mp.state.v1', LS_CACHE = 'mp.cache.v1';
 const DEFAULTS = { key: '', region: 'US', services: [], ratings: {}, ratedAt: {}, hidden: [], watchlist: [], unseen: [], titles: {}, setup: 0, mode: 'mine', lastBuilt: 0 };
 let S = { ...DEFAULTS, ...load(LS_STATE, {}) };
-const persist = () => save(LS_STATE, S);
+let saveWarned = false;
+function persist() {
+  // If another copy saved since we last loaded, start from its version and keep our new answers on top.
+  const stored = load(LS_STATE, null);
+  if (stored && (stored.rev || 0) > (S.rev || 0)) {
+    const mine = S, base = { ...DEFAULTS, ...stored };
+    for (const [id, r] of Object.entries(mine.ratings)) if (!(id in base.ratings)) { base.ratings[id] = r; base.ratedAt[id] = mine.ratedAt[id]; }
+    base.unseen = [...new Set([...(base.unseen || []), ...(mine.unseen || [])])].slice(-500);
+    base.watchlist = [...new Set([...base.watchlist, ...mine.watchlist])].filter(id => !(id in base.ratings));
+    base.titles = { ...mine.titles, ...base.titles };
+    Object.assign(base, { lastBuilt: mine.lastBuilt, genreBuilt: mine.genreBuilt, engineV: mine.engineV, mode: mine.mode, genre: mine.genre });
+    S = base;
+  }
+  S.rev = (S.rev || 0) + 1;
+  if (save(LS_STATE, S)) return true;
+  // Storage full: drop the old local-storage movie cache (it lives in IndexedDB now) and retry.
+  try { localStorage.removeItem(LS_CACHE); } catch { /* ignore */ }
+  if (save(LS_STATE, S)) return true;
+  if (!saveWarned) { saveWarned = true; setTimeout(() => toast('Couldn’t save on this device. Storage is full.'), 0); }
+  return false;
+}
 let api = S.key ? new Tmdb(S.key) : null;
 
+// Another open copy of the app (a second tab, or the home-screen app) saved newer answers:
+// take them, so this copy never writes stale ratings back over them.
+function syncFromStorage() {
+  const stored = load(LS_STATE, null);
+  if (!stored) return;
+  const next = { ...DEFAULTS, ...stored };
+  if (JSON.stringify(next) === JSON.stringify(S)) return;
+  const keyChanged = next.key !== S.key, setupChanged = next.setup !== S.setup;
+  S = next;
+  if (keyChanged) api = S.key ? new Tmdb(S.key) : null;
+  if (S.setup >= 3) recompute();
+  if (!sheetId || setupChanged) { if (setupChanged) closeSheet(); render(); }
+}
+window.addEventListener('storage', e => { if (e.key === LS_STATE) syncFromStorage(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncFromStorage(); });
+window.addEventListener('pageshow', e => { if (e.persisted) syncFromStorage(); });
+
+/* Movie details cache: IndexedDB (hundreds of MB) instead of local storage (~5 MB on iPhone). */
 const TTL = 7 * 864e5;
-const cache = new Map(Object.entries(load(LS_CACHE, {})).map(([k, v]) => [+k, v]));
+const cache = new Map();
+const idb = (() => {
+  let dbp = null;
+  const open = () => dbp || (dbp = new Promise((res, rej) => {
+    const r = indexedDB.open('movie-picks', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('movies', { keyPath: 'id' });
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  }));
+  const run = (mode, fn) => open().then(db => new Promise((res, rej) => {
+    const tx = db.transaction('movies', mode);
+    const out = fn(tx.objectStore('movies'));
+    tx.oncomplete = () => res(out && 'result' in out ? out.result : undefined);
+    tx.onerror = () => rej(tx.error);
+    tx.onabort = () => rej(tx.error);
+  }));
+  return {
+    all: () => run('readonly', st => st.getAll()),
+    put: list => run('readwrite', st => { list.forEach(m => st.put(m)); }),
+    del: ids => run('readwrite', st => { ids.forEach(id => st.delete(id)); }),
+  };
+})();
+let idbOk = typeof indexedDB !== 'undefined';
+const dirty = new Set();
 let cacheTimer;
-function persistCache() {
+function persistCache(m) {
+  if (m) dirty.add(m.id);
   clearTimeout(cacheTimer);
-  cacheTimer = setTimeout(() => {
-    const keep = new Set([...Object.keys(S.ratings).map(Number), ...S.watchlist]);
-    const must = [...cache.values()].filter(m => keep.has(m.id));
-    const rest = [...cache.values()].filter(m => !keep.has(m.id)).sort((a, b) => b.at - a.at);
-    for (const n of [1200, 700, 350]) {
-      const list = must.concat(rest.slice(0, n));
-      if (save(LS_CACHE, Object.fromEntries(list.map(m => [m.id, m])))) return;
+  cacheTimer = setTimeout(async () => {
+    const list = [...dirty].map(id => cache.get(id)).filter(Boolean);
+    dirty.clear();
+    if (idbOk) {
+      try {
+        await idb.put(list);
+        if (cache.size > 2500) {
+          const keep = new Set([...Object.keys(S.ratings).map(Number), ...S.watchlist]);
+          const old = [...cache.values()].filter(x => !keep.has(x.id)).sort((a, b) => a.at - b.at).slice(0, cache.size - 2000);
+          old.forEach(x => cache.delete(x.id));
+          await idb.del(old.map(x => x.id));
+        }
+        return;
+      } catch { idbOk = false; }
     }
+    // No IndexedDB (rare): keep a small slice in local storage, leaving room for your ratings.
+    const keep = new Set([...Object.keys(S.ratings).map(Number), ...S.watchlist]);
+    const must = [...cache.values()].filter(x => keep.has(x.id));
+    const rest = [...cache.values()].filter(x => !keep.has(x.id)).sort((a, b) => b.at - a.at).slice(0, 200);
+    save(LS_CACHE, Object.fromEntries(must.concat(rest).map(x => [x.id, x])));
   }, 400);
+}
+async function loadCache() {
+  const legacy = load(LS_CACHE, null);
+  if (idbOk) {
+    try {
+      for (const m of await idb.all()) cache.set(m.id, m);
+      if (legacy) {
+        const moved = Object.values(legacy).filter(m => !cache.has(m.id));
+        moved.forEach(m => cache.set(m.id, m));
+        await idb.put(moved);
+        localStorage.removeItem(LS_CACHE);
+      }
+      return;
+    } catch { idbOk = false; }
+  }
+  if (legacy) Object.values(legacy).forEach(m => cache.set(m.id, m));
 }
 const fresh = m => m && m.region === S.region && Date.now() - m.at < TTL;
 
@@ -79,7 +170,7 @@ function details(id) {
   if (fresh(c)) return Promise.resolve(c);
   if (inflight.has(id)) return inflight.get(id);
   const p = api.get(`/movie/${id}`, { append_to_response: 'keywords,credits,watch/providers,recommendations,videos', language: 'en-US' })
-    .then(d => { const m = trimMovie(d, S.region); cache.set(id, m); persistCache(); return m; })
+    .then(d => { const m = trimMovie(d, S.region); cache.set(id, m); persistCache(m); return m; })
     .catch(e => { if (c) return c; throw e; })
     .finally(() => inflight.delete(id));
   inflight.set(id, p);
@@ -100,7 +191,7 @@ async function moreRecs(m) {
   try {
     const d = await api.get(`/movie/${m.id}/recommendations`, { page: 2, language: 'en-US' });
     m.recs2 = (d.results || []).map(r => r.id);
-    persistCache();
+    persistCache(m);
   } catch (e) { if (e.code === 'bad-key') throw e; }
   return m;
 }
@@ -310,7 +401,8 @@ function tick() {
 function renderHome() {
   const hasSvc = S.services.length > 0;
   const gname = S.genre ? genreName(S.genre) : '';
-  const seg = `<div class="filters">${hasSvc ? `<div class="seg" role="group" aria-label="Show picks">${[['mine', 'On my services'], ['all', 'Everywhere']].map(([k, l]) =>
+  const cta = `<button class="finder-cta" data-act="finder"><span class="fc-ic">${ic('search')}</span><span class="fc-t"><b>Looking for a movie to watch?</b><span>Answer a few quick questions</span></span>${ic('next', 'fc-go')}</button>`;
+  const seg = cta + `<div class="filters">${hasSvc ? `<div class="seg" role="group" aria-label="Show picks">${[['mine', 'On my services'], ['all', 'Everywhere']].map(([k, l]) =>
     `<button data-act="mode" data-v="${k}" aria-pressed="${S.mode === k}">${l}</button>`).join('')}</div>` : ''}
     <div class="genre-pick"><button class="genre-btn ${S.genre ? 'on' : ''}" data-act="genres" aria-haspopup="dialog">${ic('grid')}<span>${S.genre ? esc(gname) : 'Genre'}</span>${ic('chev', 'chev')}</button>${S.genre ? `<button class="genre-x" data-act="genre" data-g="0" aria-label="Show all genres">${ic('x')}</button>` : ''}</div></div>`;
   const loved = Object.values(S.ratings).filter(v => v > 0).length;
@@ -672,6 +764,7 @@ function renderChosen() {
 
 /* ---------- sheet ---------- */
 async function openSheet(id) {
+  finder.returnTo = sheetId === 'finder';
   sheetId = id;
   const el = $('#sheet');
   const m = getMovie(id) || { id, title: '' };
@@ -683,6 +776,7 @@ async function openSheet(id) {
   catch (e) { if (sheetId === id) { const p = $('.sheet-loading', el); if (p) p.textContent = e.message; } }
 }
 function refreshSheet() {
+  if (sheetId === 'finder') { renderFinder(); return; }
   if (typeof sheetId !== 'number') return;
   const m = getMovie(sheetId);
   if (!m) return;
@@ -691,6 +785,136 @@ function refreshSheet() {
   const p2 = $('.sheet-panel');
   if (p2) p2.scrollTop = top;
 }
+/* ---------- finder: "Looking for a movie to watch?" ---------- */
+const finder = { step: 0, answers: {}, results: null, loading: false, done: 0, total: 0, shown: 6, error: null, returnTo: false, opened: false };
+
+function finderQuestions() {
+  const year = new Date().getFullYear();
+  const qs = [
+    { k: 'mood', q: 'What are you in the mood for?', opts: [
+      { v: 'fun', l: 'Something fun and light', s: 'Comedy, animation, feel-good', g: [35, 16, 10751] },
+      { v: 'tense', l: 'Edge of my seat', s: 'Thrillers, crime, action', g: [53, 80, 28] },
+      { v: 'think', l: 'Something that makes me think', s: 'Sci-fi, mysteries, big ideas', g: [878, 9648] },
+      { v: 'scary', l: 'Scare me', s: 'Horror', g: [27] },
+      { v: 'feel', l: 'Something that hits me in the feels', s: 'Drama, romance', g: [18, 10749] },
+      { v: 'epic', l: 'A big adventure', s: 'Adventure, fantasy, action', g: [12, 14, 28] },
+    ] },
+    { k: 'who', q: 'Who’s watching?', opts: [
+      { v: 'solo', l: 'Just me' }, { v: 'date', l: 'Date night' }, { v: 'friends', l: 'Friends' },
+      { v: 'family', l: 'Family with kids', s: 'Rated PG or lower' },
+    ] },
+    { k: 'len', q: 'How much time do you have?', opts: [
+      { v: 'short', l: 'Under 1h 45m', max: 105 }, { v: 'mid', l: 'Up to about 2 hours', max: 130 }, { v: 'any', l: 'Length doesn’t matter' },
+    ] },
+    { k: 'era', q: 'New or old?', opts: [
+      { v: 'new', l: 'Recent', s: 'Last 10 years', from: year - 10 }, { v: 'modern', l: '2000s or newer', from: 2000 }, { v: 'any', l: 'Anything, classics too' },
+    ] },
+    { k: 'vibe', q: 'Play it safe or try something different?', opts: [
+      { v: 'safe', l: 'Like what I usually love' }, { v: 'new', l: 'Surprise me a little', s: 'Still your taste, just less obvious' },
+    ] },
+  ];
+  if (S.services.length) qs.push({ k: 'where', q: 'Where should it be?', opts: [
+    { v: 'mine', l: 'On my services', s: S.services.map(x => x.name).join(', ') }, { v: 'any', l: 'Anywhere', s: 'I don’t mind renting' },
+  ] });
+  return qs;
+}
+const fAnswer = k => finderQuestions().find(q => q.k === k)?.opts.find(o => o.v === finder.answers[k]) || {};
+
+function openFinder(fresh) {
+  if (fresh) Object.assign(finder, { step: 0, answers: {}, results: null, loading: false, error: null, shown: 6, opened: false });
+  sheetId = 'finder';
+  renderFinder();
+  $('#sheet').classList.add('open');
+  document.body.classList.add('lock');
+}
+
+function renderFinder() {
+  const el = $('#sheet');
+  const still = finder.opened ? 'still' : '';
+  finder.opened = true;
+  let body;
+  if (finder.loading) {
+    const pct = finder.total ? Math.round((finder.done / finder.total) * 100) : 6;
+    body = `<div class="f-loading"><h2 id="fTitle">Finding your movie…</h2><div class="progress"><i style="width:${pct}%"></i></div><p class="muted small" id="fProg">Checking what fits your answers and your taste</p></div>`;
+  } else if (finder.results || finder.error) {
+    body = finderResultsHTML();
+  } else {
+    const qs = finderQuestions(), i = finder.step, q = qs[i];
+    body = `<div class="f-top">${i > 0 ? `<button class="f-back" data-act="f-back">${ic('back')}<span>Back</span></button>` : '<span></span>'}<span class="f-step">${i + 1} of ${qs.length}</span></div>
+      <div class="f-bar"><i style="width:${(i / qs.length) * 100}%"></i></div>
+      <h2 id="fTitle">${esc(q.q)}</h2>
+      <div class="f-opts">${q.opts.map(o => `<button class="f-opt ${finder.answers[q.k] === o.v ? 'on' : ''}" data-act="f-opt" data-v="${o.v}"><span class="f-l">${esc(o.l)}</span>${o.s ? `<span class="f-s">${esc(o.s)}</span>` : ''}</button>`).join('')}</div>`;
+  }
+  el.innerHTML = `<div class="sheet-bg" data-act="close"></div>
+  <div class="sheet-panel finder-panel ${still}" role="dialog" aria-modal="true" aria-labelledby="fTitle">
+    <button class="icon-btn sheet-x" data-act="close" aria-label="Close">${ic('x')}</button>
+    <div class="finder-body">${body}</div>
+  </div>`;
+}
+
+function finderResultsHTML() {
+  const head = `<div class="f-top"><button class="f-back" data-act="f-restart">${ic('back')}<span>Change answers</span></button><span></span></div>`;
+  if (finder.error) return `${head}<h2 id="fTitle">Couldn’t load movies</h2><p class="muted">${esc(finder.error.message)}</p><button class="btn primary" data-act="f-run">Try again</button>`;
+  const summary = ['mood', 'who', 'len', 'era'].map(k => fAnswer(k).l).filter(Boolean).join(' · ');
+  const vis = finder.results.filter(r => S.ratings[r.movie.id] == null && !S.hidden.includes(r.movie.id));
+  if (!vis.length) {
+    return `${head}<h2 id="fTitle">Nothing matched all of that</h2><p class="muted">${esc(summary)}</p>
+      <div class="empty-acts left">${finder.answers.where === 'mine' ? '<button class="btn primary" data-act="f-anywhere">Look everywhere</button>' : ''}<button class="btn ghost" data-act="f-restart">Change answers</button></div>`;
+  }
+  const [top, ...rest] = vis, m = top.movie;
+  const row = r => { const x = r.movie; return `<article class="wl-row" data-card="${x.id}">
+    <button class="wl-poster" data-act="open" data-id="${x.id}" aria-label="${esc(x.title)} details">${posterImg(x, 'w185')}</button>
+    <div class="wl-main"><h3><button data-act="open" data-id="${x.id}">${esc(x.title)}</button></h3>
+      <p class="meta">${metaLine(x)}</p><p class="why small">${whyHTML(r.why, true)}</p>${whereSmall(r.avail)}${actsHTML(x.id)}</div></article>`; };
+  return `${head}<h2 id="fTitle">Watch this tonight</h2><p class="muted small f-sum">${esc(summary)}</p>
+    <article class="f-pick" data-card="${m.id}">
+      <button class="f-poster" data-act="open" data-id="${m.id}" aria-label="${esc(m.title)} details">${posterImg(m, 'w342')}</button>
+      <div class="f-info"><h3><button data-act="open" data-id="${m.id}">${esc(m.title)}</button></h3>
+        <p class="meta">${metaLine(m)}</p><p class="why">${whyHTML(top.why)}</p>
+        <div class="f-acts">${wherePill(top)}${actsHTML(m.id)}</div></div>
+    </article>
+    ${rest.length ? `<h3 class="sheet-h">Also good picks</h3><div class="wl">${rest.slice(0, finder.shown).map(row).join('')}</div>` : ''}
+    ${rest.length > finder.shown ? '<div class="more"><button class="btn ghost" data-act="f-more">Show more</button></div>' : ''}`;
+}
+
+async function runFinder() {
+  const A = finder.answers, mood = fAnswer('mood'), len = fAnswer('len'), era = fAnswer('era');
+  const family = A.who === 'family';
+  Object.assign(finder, { loading: true, done: 0, total: 0, error: null, results: null, shown: 6 });
+  renderFinder();
+  try {
+    const base = { include_adult: false, language: 'en-US', watch_region: S.region, with_genres: mood.g.join('|'), 'vote_count.gte': 150, 'with_runtime.gte': 70 };
+    if (len.max) base['with_runtime.lte'] = len.max;
+    if (era.from) base['primary_release_date.gte'] = `${era.from}-01-01`;
+    if (family) Object.assign(base, { certification_country: 'US', 'certification.lte': 'PG', without_genres: '27' });
+    if (A.where === 'mine') Object.assign(base, { with_watch_providers: S.services.flatMap(x => x.ids).join('|'), with_watch_monetization_types: 'flatrate|free|ads' });
+    const qs = [1, 2, 3].map(page => ({ ...base, sort_by: 'popularity.desc', page }))
+      .concat([1, 2].map(page => ({ ...base, sort_by: 'vote_average.desc', 'vote_count.gte': 800, page })));
+    const res = await Promise.all(qs.map(q => api.get('/discover/movie', q).catch(e => { if (e.code === 'bad-key') throw e; return { results: [] }; })));
+    const found = [...new Set(res.flatMap(r => (r.results || []).map(x => x.id)))];
+    await detailsMany(found.slice(0, 140), (d, t) => {
+      finder.done = d; finder.total = t;
+      const bar = $('.f-loading .progress i'); if (bar) bar.style.width = `${Math.round((d / t) * 100)}%`;
+    });
+    const allowed = family ? new Set(found) : null;
+    const ok = m => (!len.max || !m.runtime || m.runtime <= len.max + 5)
+      && (!era.from || (m.year || 0) >= era.from)
+      && (!allowed || allowed.has(m.id));
+    let list = recommend({
+      movies: cache, ratings: S.ratings, hidden: new Set(S.hidden), myBrands: myBrands(), mode: 'all', today: today(),
+      soft: Object.fromEntries(S.watchlist.map(id => [id, 0.5])),
+      focusGenres: mood.g, filter: ok,
+      tune: { explore: A.vibe === 'new', famBoost: A.who === 'friends' || A.who === 'date' ? 0.06 : 0 },
+    });
+    if (A.where === 'mine') list = list.filter(r => r.onMine);
+    finder.results = list.slice(0, 40);
+  } catch (e) {
+    finder.error = e;
+  }
+  finder.loading = false;
+  if (sheetId === 'finder') renderFinder();
+}
+
 function openGenres() {
   sheetId = 'genres';
   const counts = new Map();
@@ -723,6 +947,8 @@ function openGenres() {
 }
 
 function closeSheet() {
+  if (typeof sheetId === 'number' && finder.returnTo) { finder.returnTo = false; openFinder(false); return; }
+  finder.returnTo = false;
   sheetId = null;
   $('#sheet').classList.remove('open');
   $('#sheet').innerHTML = '';
@@ -812,11 +1038,23 @@ function onClick(e) {
     case 'open': openSheet(id); break;
     case 'close': closeSheet(); break;
     case 'like': case 'dislike': case 'save': case 'unsave': case 'clear':
+      if (inSheet) { act(id, a === 'save' && S.watchlist.includes(id) ? 'unsave' : a); refreshSheet(); break; }
       if (a === 'save' && S.watchlist.includes(id)) { leaveThen(id, () => act(id, 'unsave')); break; }
-      if (inSheet) { act(id, a); refreshSheet(); break; }
       leaveThen(id, () => act(id, a)); break;
     case 'hide': closeSheet(); leaveThen(id, () => act(id, 'hide')); break;
     case 'genres': openGenres(); break;
+    case 'finder': openFinder(true); break;
+    case 'f-opt': {
+      const qs = finderQuestions();
+      finder.answers[qs[finder.step].k] = b.dataset.v;
+      if (finder.step < qs.length - 1) { finder.step++; renderFinder(); } else runFinder();
+      break;
+    }
+    case 'f-back': finder.step = Math.max(0, finder.step - 1); renderFinder(); break;
+    case 'f-restart': Object.assign(finder, { step: 0, results: null, error: null }); renderFinder(); break;
+    case 'f-run': runFinder(); break;
+    case 'f-anywhere': finder.answers.where = 'any'; runFinder(); break;
+    case 'f-more': finder.shown += 6; renderFinder(); break;
     case 'genre': {
       const g = +b.dataset.g || null;
       closeSheet();
@@ -861,22 +1099,25 @@ function onSubmit(e) {
   if (e.target.classList.contains('keyform')) { e.preventDefault(); checkKey(e.target); }
 }
 
-window.addEventListener('hashchange', () => { closeSheet(); confirmReset = false; render(); window.scrollTo(0, 0); });
+window.addEventListener('hashchange', () => { finder.returnTo = false; closeSheet(); confirmReset = false; render(); window.scrollTo(0, 0); });
 document.addEventListener('click', onClick);
 document.addEventListener('input', onInput);
 document.addEventListener('change', onChange);
 document.addEventListener('submit', onSubmit);
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && sheetId) closeSheet(); });
 
-if (S.setup >= 3) {
-  recompute();
-  render();
-  // Bump ENGINE_V when the picker changes so existing users get a fresh pool.
-  const ENGINE_V = 2;
-  const stale = !S.lastBuilt || Date.now() - S.lastBuilt > 2 * 864e5 || !recs.length || S.engineV !== ENGINE_V;
-  S.engineV = ENGINE_V; persist();
-  if (stale) buildPool();
-} else {
-  if (!api && S.setup > 0) S.setup = 0;
-  render();
-}
+(async () => {
+  await loadCache();
+  if (S.setup >= 3) {
+    recompute();
+    render();
+    // Bump ENGINE_V when the picker changes so existing users get a fresh pool.
+    const ENGINE_V = 2;
+    const stale = !S.lastBuilt || Date.now() - S.lastBuilt > 2 * 864e5 || !recs.length || S.engineV !== ENGINE_V;
+    S.engineV = ENGINE_V; persist();
+    if (stale) buildPool();
+  } else {
+    if (!api && S.setup > 0) S.setup = 0;
+    render();
+  }
+})();
