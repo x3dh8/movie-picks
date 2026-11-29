@@ -579,10 +579,117 @@ function renderYou() {
       <label class="sel sm"><span class="sr">Country</span><select id="region2">${REGIONS.map(([c, n]) => `<option value="${c}" ${c === S.region ? 'selected' : ''}>${n}</option>`).join('')}</select></label></div>
     <div class="set-row ${keyEdit ? 'col' : ''}"><div><p class="set-l">TMDB key</p><p class="set-v">${keyEdit ? 'Paste a new key below.' : `Ends in ${esc(S.key.slice(-4))}`}</p></div>
       ${keyEdit ? keyForm('keyForm2', 'Save key') : '<button class="btn ghost sm" data-act="key-edit">Change</button>'}</div>
+    <div class="set-row"><div><p class="set-l">${isInstalled() ? 'Back up' : 'Add to home screen'}</p><p class="set-v">${isInstalled() ? 'Save a code with your ratings, watchlist and settings.' : 'Keep all your ratings when you move the app to your home screen.'}</p></div>
+      <button class="btn ghost sm" data-act="backup">${isInstalled() ? 'Back up' : 'Move it'}</button></div>
+    <div class="set-row"><div><p class="set-l">Restore</p><p class="set-v">Bring in ratings from a backup code or file.</p></div>
+      <button class="btn ghost sm" data-act="restore">Restore</button></div>
     <div class="set-row"><div><p class="set-l">Start over</p><p class="set-v">Erase your ratings, watchlist and key from this device.</p></div>
       <button class="btn ${confirmReset ? 'danger' : 'ghost'} sm" data-act="reset">${confirmReset ? 'Tap again to erase' : 'Start over'}</button></div>
   </div>
   <p class="attrib">Movie data from <a href="https://www.themoviedb.org" target="_blank" rel="noopener">TMDB</a>. Streaming availability from JustWatch. This app uses the TMDB API but is not endorsed or certified by TMDB.</p>`;
+}
+
+/* ---------- backup & restore ---------- */
+// iPhone gives a home-screen app its own storage, separate from Safari, so data moves over with a code.
+const BACKUP_KEYS = ['key', 'region', 'services', 'ratings', 'ratedAt', 'hidden', 'watchlist', 'unseen', 'titles', 'mode', 'kw'];
+const isInstalled = () => window.navigator.standalone === true || !!window.matchMedia?.('(display-mode: standalone)').matches;
+
+function backupJSON() {
+  return JSON.stringify({ app: 'movie-picks', v: 1, at: new Date().toISOString(), state: Object.fromEntries(BACKUP_KEYS.map(k => [k, S[k]])) });
+}
+function backupCode() {
+  let bin = '';
+  new TextEncoder().encode(backupJSON()).forEach(b => { bin += String.fromCharCode(b); });
+  return 'MOVIEPICKS1:' + btoa(bin);
+}
+function parseBackup(text) {
+  const t = String(text || '').trim();
+  if (!t) throw new Error('Paste your backup code first.');
+  try {
+    const m = t.match(/MOVIEPICKS1:([A-Za-z0-9+/=\s]+)/);
+    const json = m ? new TextDecoder().decode(Uint8Array.from(atob(m[1].replace(/\s+/g, '')), c => c.charCodeAt(0))) : t;
+    const d = JSON.parse(json);
+    if (d.app !== 'movie-picks' || !d.state || typeof d.state.ratings !== 'object') throw new Error();
+    return d;
+  } catch {
+    throw new Error('That doesn’t look like a Movie Picks backup. Make sure you copied the whole code.');
+  }
+}
+function applyBackup(d) {
+  const b = { ...DEFAULTS, ...d.state };
+  const ratings = { ...S.ratings, ...b.ratings };
+  S = {
+    ...S,
+    key: b.key || S.key,
+    region: b.region || S.region,
+    services: b.services && b.services.length ? b.services : S.services,
+    ratings,
+    ratedAt: { ...S.ratedAt, ...b.ratedAt },
+    hidden: [...new Set([...S.hidden, ...(b.hidden || [])])],
+    watchlist: [...new Set([...(b.watchlist || []), ...S.watchlist])].filter(id => !(id in ratings)),
+    unseen: [...new Set([...(S.unseen || []), ...(b.unseen || [])])].slice(-500),
+    titles: { ...S.titles, ...b.titles },
+    kw: { ...(S.kw || {}), ...(b.kw || {}) },
+    mode: b.mode || S.mode,
+    genre: null,
+    lastBuilt: 0,
+  };
+  const loved = Object.values(S.ratings).filter(v => v > 0).length;
+  S.setup = !S.key ? 0 : loved ? 3 : Math.max(S.setup, 1);
+  S.lastRegion = S.region;
+  api = S.key ? new Tmdb(S.key) : null;
+  persist();
+  return { rated: Object.keys(b.ratings || {}).length, saved: (b.watchlist || []).length };
+}
+
+function openPanel(id, inner) {
+  sheetId = id;
+  const el = $('#sheet');
+  el.innerHTML = `<div class="sheet-bg" data-act="close"></div>
+  <div class="sheet-panel small-panel" role="dialog" aria-modal="true" aria-labelledby="pTitle">
+    <button class="icon-btn sheet-x" data-act="close" aria-label="Close">${ic('x')}</button>
+    <div class="panel-body">${inner}</div></div>`;
+  el.classList.add('open');
+  document.body.classList.add('lock');
+}
+
+function openBackup() {
+  const n = Object.keys(S.ratings).length;
+  openPanel('backup', `<h2 id="pTitle">${isInstalled() ? 'Back up your data' : 'Move to your home screen'}</h2>
+    <p class="muted small">This code holds your ${n} ratings, your watchlist, your services and your TMDB key. Keep it to yourself, since it includes your key.</p>
+    <textarea id="bkCode" class="field code" readonly rows="4" aria-label="Backup code">${esc(backupCode())}</textarea>
+    <div class="btn-row"><button class="btn primary" data-act="bk-copy">Copy code</button><button class="btn ghost" data-act="bk-file">Save as file</button></div>
+    ${isInstalled() ? '' : `<div class="howto"><h3>How to move it</h3><ol>
+      <li>Tap <b>Copy code</b> above.</li>
+      <li>In Safari, tap the Share button, then <b>Add to Home Screen</b>.</li>
+      <li>Open Movie Picks from your home screen and tap <b>Restore from backup</b>.</li>
+      <li>Paste the code and tap <b>Restore</b>. Everything’s back.</li></ol>
+      <p class="muted small">After that, use the home-screen app. Safari and the home-screen app don’t share ratings.</p></div>`}`);
+}
+
+function openRestore() {
+  openPanel('restore', `<h2 id="pTitle">Restore from backup</h2>
+    <p class="muted small">Paste the code you copied, or choose a backup file. Anything already here is kept and your backup is added on top.</p>
+    <textarea id="rsCode" class="field code" rows="4" placeholder="MOVIEPICKS1:…" aria-label="Backup code" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+    <p class="err" id="rsErr" role="alert"></p>
+    <div class="btn-row"><button class="btn primary" data-act="rs-go">Restore</button><button class="btn ghost" data-act="rs-paste">Paste</button>
+      <label class="btn ghost file-btn">Choose file<input type="file" id="rsFile" accept=".json,application/json,text/plain"></label></div>`);
+}
+
+function doRestore(text) {
+  const err = $('#rsErr');
+  try {
+    const d = parseBackup(text);
+    const r = applyBackup(d);
+    closeSheet();
+    keyEdit = false;
+    if (S.setup >= 3) { history.replaceState(null, '', location.pathname); recompute(); }
+    render(); window.scrollTo(0, 0);
+    toast(`Restored ${r.rated} ratings${r.saved ? ` and ${r.saved} saved movies` : ''}`);
+    if (S.setup >= 3) buildPool();
+  } catch (e) {
+    if (err) err.textContent = e.message;
+  }
 }
 
 /* ---------- setup ---------- */
@@ -599,7 +706,8 @@ const keyForm = (id, label) => `<form id="${id}" class="keyform" novalidate>
 
 function renderSetup() {
   if (S.setup === 0) return `<div class="setup">${setupHead(0)}<h1>Connect to TMDB</h1>
-    <p class="lead">This is where posters, movie info and streaming availability come from. Your key is only saved on this device.</p>${keyForm('keyForm', 'Continue')}</div>`;
+    <p class="lead">This is where posters, movie info and streaming availability come from. Your key is only saved on this device.</p>${keyForm('keyForm', 'Continue')}
+    <div class="restore-hint"><p><b>Already set it up somewhere else?</b><span>Bring your ratings, watchlist and key over with a backup code.</span></p><button class="btn ghost" data-act="restore">Restore from backup</button></div></div>`;
   if (S.setup === 1) return renderServicesPage(false);
   return renderTastePage(false);
 }
@@ -1141,6 +1249,28 @@ function onClick(e) {
     case 'svc-done': { const changed = S.lastRegion !== S.region; commitServices(); S.lastRegion = S.region; persist(); location.hash = '#you'; recompute(); if (changed) buildPool(); break; }
     case 'finish': S.setup = 3; S.lastRegion = S.region; persist(); history.replaceState(null, '', location.pathname); render(); window.scrollTo(0, 0); buildPool(); break;
     case 'add-done': location.hash = ''; buildPool(); break;
+    case 'backup': openBackup(); break;
+    case 'restore': openRestore(); break;
+    case 'bk-copy': {
+      const code = $('#bkCode').value;
+      const done = () => toast('Backup code copied');
+      const fallback = () => { const t = $('#bkCode'); t.focus(); t.select(); t.setSelectionRange(0, code.length); try { document.execCommand('copy') ? done() : toast('Select the code and copy it'); } catch { toast('Select the code and copy it'); } };
+      if (navigator.clipboard?.writeText) navigator.clipboard.writeText(code).then(done, fallback); else fallback();
+      break;
+    }
+    case 'bk-file': {
+      const url = URL.createObjectURL(new Blob([backupJSON()], { type: 'application/json' }));
+      const a = document.createElement('a');
+      a.href = url; a.download = `movie-picks-backup-${today()}.json`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      break;
+    }
+    case 'rs-go': doRestore($('#rsCode').value); break;
+    case 'rs-paste':
+      if (navigator.clipboard?.readText) navigator.clipboard.readText().then(t => { $('#rsCode').value = t; doRestore(t); }, () => $('#rsCode').focus());
+      else $('#rsCode').focus();
+      break;
     case 'key-edit': keyEdit = true; render(); $('#keyForm2-in')?.focus(); break;
     case 'reset':
       if (!confirmReset) { confirmReset = true; render(); break; }
@@ -1154,6 +1284,9 @@ function onInput(e) {
   if (e.target.id === 'svcFilter') renderSvcGrid();
 }
 function onChange(e) {
+  if (e.target.id === 'rsFile' && e.target.files?.[0]) {
+    e.target.files[0].text().then(t => { $('#rsCode').value = t.length > 2000 ? '(backup file loaded)' : t; doRestore(t); });
+  }
   if (e.target.id === 'region') { S.region = e.target.value; persist(); $('#svcGrid').innerHTML = '<p class="muted">Loading services…</p>'; loadProviders(); }
   if (e.target.id === 'region2') { S.region = e.target.value; S.lastRegion = S.region; persist(); toast('Updating where-to-watch…'); buildPool(); }
 }
