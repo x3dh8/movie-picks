@@ -1,7 +1,7 @@
 // Recommendation engine: pure functions, no DOM or network.
 
 // Feature-type weights: how much sharing each kind of trait says about taste.
-export const TYPE_W = { g: 0.6, k: 1.0, d: 2.2, w: 1.3, c: 0.7, col: 2.5, l: 0.5, dec: 0.35 };
+export const TYPE_W = { g: 0.6, k: 1.2, d: 2.2, w: 1.3, c: 0.5, col: 2.5, l: 0.5, dec: 0.35 };
 
 // Groups provider variants ("Netflix Standard with Ads", "Paramount+ Amazon Channel")
 // under one brand so a subscription matches every tier of it.
@@ -114,15 +114,20 @@ export function availability(m, myBrands = new Set()) {
 
 const NOISE_KW = /^based on|^sequel$|^remake$|^woman director$/;
 
-export function recommend({ movies, ratings, hidden = new Set(), myBrands = new Set(), mode = 'mine', today = '9999-12-31', limit = 400 }) {
+const hasGenre = (m, g) => (m.genres || []).some(x => x.id === g);
+
+// soft: extra weak signals, id -> weight (e.g. watchlist saves = 0.5, a half-like).
+// focusGenre: only rank movies in this genre, leaning on the user's likes inside it.
+export function recommend({ movies, ratings, hidden = new Set(), myBrands = new Set(), mode = 'mine', today = '9999-12-31', limit = 400, soft = {}, focusGenre = null }) {
   const all = [...movies.values()];
   const liked = [], disliked = [];
   for (const m of all) {
     const r = ratings[m.id];
-    if (r > 0) liked.push(m);
+    if (r > 0) liked.push({ m, w: 1 });
     else if (r < 0) disliked.push(m);
+    else if (soft[m.id] > 0) liked.push({ m, w: soft[m.id] });
   }
-  if (!liked.length) return [];
+  if (!liked.some(x => x.w >= 1)) return [];
 
   const idf = buildIdf(all);
   const vecs = new Map();
@@ -132,29 +137,42 @@ export function recommend({ movies, ratings, hidden = new Set(), myBrands = new 
     return v;
   };
 
+  // In a genre, the favorites from that genre are the ones that matter for similarity.
+  let simBase = liked;
+  if (focusGenre) {
+    const inG = liked.filter(x => hasGenre(x.m, focusGenre));
+    if (inG.filter(x => x.w >= 1).length >= 2) simBase = inG;
+  }
+
   // TMDB's own "people who liked X also liked" lists act as a collaborative signal.
   const collab = new Map(), ncollab = new Map(), recBy = new Map();
-  for (const L of liked) allRecs(L).forEach((id, i) => {
-    collab.set(id, (collab.get(id) || 0) + 1 / (1 + i / 10));
-    if (!recBy.has(id)) recBy.set(id, []);
-    recBy.get(id).push(L);
-  });
+  for (const { m: L, w } of liked) {
+    const gw = focusGenre && !hasGenre(L, focusGenre) ? 0.5 : 1;
+    allRecs(L).forEach((id, i) => {
+      collab.set(id, (collab.get(id) || 0) + (w * gw) / (1 + i / 10));
+      if (w >= 1) {
+        if (!recBy.has(id)) recBy.set(id, []);
+        recBy.get(id).push(L);
+      }
+    });
+  }
   for (const D of disliked) allRecs(D).forEach((id, i) => {
     ncollab.set(id, (ncollab.get(id) || 0) + 1 / (1 + i / 10));
   });
-  const era = eraProfile(liked);
+  const era = eraProfile(liked.filter(x => x.w >= 1).map(x => x.m));
 
   const W = [0.55, 0.28, 0.17];
   const rows = [];
   for (const m of all) {
     if (ratings[m.id] != null || hidden.has(m.id) || m.adult) continue;
     if (!m.release || m.release > today) continue;
+    if (focusGenre && !hasGenre(m, focusGenre)) continue;
     // Deep cuts only get in when several of your favorites point at them.
     const co = collab.get(m.id) || 0;
     if ((m.votes || 0) < 30 || ((m.votes || 0) < 250 && co < 1.2)) continue;
     const v = V(m);
     // Nearest liked movies, not the average: someone can love both horror and rom-coms.
-    const sims = liked.map(L => ({ s: cosine(v, V(L)), L })).sort((a, b) => b.s - a.s);
+    const sims = simBase.map(({ m: L, w }) => ({ s: cosine(v, V(L)) * (w >= 1 ? 1 : 0.6 * w), L, w })).sort((a, b) => b.s - a.s);
     let num = 0, den = 0;
     sims.slice(0, 3).forEach((x, i) => { num += W[i] * x.s; den += W[i]; });
     const content = den ? num / den : 0;
@@ -178,7 +196,7 @@ export function recommend({ movies, ratings, hidden = new Set(), myBrands = new 
     const c = r.content / maxC, n = r.neg / maxC;
     r.score = 0.30 * c + 0.36 * r.collab + 0.10 * r.q + 0.12 * r.fam + 0.12 * r.era
       - 0.6 * Math.max(0, n - 0.5 * c)
-      - 0.15 * r.ncollab
+      - 0.25 * r.ncollab
       + (r.onMine ? 0.04 : 0);
   }
 
@@ -194,7 +212,7 @@ export function recommend({ movies, ratings, hidden = new Set(), myBrands = new 
     head.forEach((r, i) => {
       let red = 0;
       for (const p of recent) red = Math.max(red, cosine(r.v, p.v));
-      const val = r.score - 0.22 * red;
+      const val = r.score - 0.15 * red;
       if (val > bv) { bv = val; bi = i; }
     });
     picked.push(head.splice(bi, 1)[0]);
@@ -214,7 +232,7 @@ function explain(r, recBy, idf) {
   const m = r.m;
   const simOf = new Map(r.sims.map(x => [x.L.id, x.s]));
   const fromRecs = [...(recBy.get(m.id) || [])].sort((a, b) => (simOf.get(b.id) || 0) - (simOf.get(a.id) || 0));
-  const top = r.sims.filter(x => x.s > 0.02).slice(0, 3).map(x => x.L);
+  const top = r.sims.filter(x => x.s > 0.02 && x.w >= 1).slice(0, 3).map(x => x.L);
   const because = [];
   for (const L of [...fromRecs, ...top]) if (!because.includes(L) && because.length < 2) because.push(L);
 
