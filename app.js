@@ -1,4 +1,5 @@
 import { recommend, tasteSummary, availability, brandKey, eraProfile, allRecs } from './engine.js';
+
 import { Tmdb, trimMovie } from './api.js';
 
 /* ---------- helpers ---------- */
@@ -24,9 +25,14 @@ const ICONS = {
   check: '<path d="M20 6 9 17l-5-5"/>',
   play: '<polygon points="6 3 20 12 6 21 6 3"/>',
   back: '<path d="m15 18-6-6 6-6"/>',
+  grid: '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>',
+  chev: '<path d="m6 9 6 6 6-6"/>',
 };
 const ic = (n, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[n]}</svg>`;
 const LOGO = '<svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a3 3 0 0 0 0 6v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3a3 3 0 0 0 0-6Z"/><path d="M15 6v2M15 11v2M15 16v2" stroke="#0b0c0e" stroke-width="1.6" stroke-linecap="round"/></svg>';
+
+const GENRES = [[28, 'Action'], [12, 'Adventure'], [16, 'Animation'], [35, 'Comedy'], [80, 'Crime'], [99, 'Documentary'], [18, 'Drama'], [10751, 'Family'], [14, 'Fantasy'], [36, 'History'], [27, 'Horror'], [10402, 'Music'], [9648, 'Mystery'], [10749, 'Romance'], [878, 'Sci-Fi'], [53, 'Thriller'], [10752, 'War'], [37, 'Western']];
+const genreName = g => (GENRES.find(x => x[0] === g) || [0, 'Genre'])[1];
 
 const REGIONS = [['US', 'United States'], ['CA', 'Canada'], ['GB', 'United Kingdom'], ['IE', 'Ireland'], ['AU', 'Australia'], ['NZ', 'New Zealand'], ['DE', 'Germany'], ['FR', 'France'], ['ES', 'Spain'], ['IT', 'Italy'], ['NL', 'Netherlands'], ['SE', 'Sweden'], ['NO', 'Norway'], ['DK', 'Denmark'], ['FI', 'Finland'], ['MX', 'Mexico'], ['BR', 'Brazil'], ['AR', 'Argentina'], ['IN', 'India'], ['JP', 'Japan'], ['KR', 'South Korea'], ['PH', 'Philippines'], ['ZA', 'South Africa']];
 
@@ -63,7 +69,8 @@ let popular = null, searchSeq = 0, searchTimer;
 
 const myBrands = () => new Set(S.services.map(s => s.key));
 const svcName = p => S.services.find(s => s.key === brandKey(p.name))?.name || p.name;
-const getMovie = id => cache.get(id) || S.titles[id] || null;
+const liteMap = new Map(); // light movie info from lists (title, year, poster) before full details load
+const getMovie = id => cache.get(id) || S.titles[id] || liteMap.get(id) || null;
 
 /* ---------- data ---------- */
 const inflight = new Map();
@@ -117,6 +124,24 @@ async function discoverIds(rated) {
   return res.flatMap(r => (r.results || []).map(x => x.id));
 }
 
+// Candidates for one genre: popular and acclaimed, within your era, on your services and everywhere.
+async function genreIds(g, liked) {
+  const era = eraProfile(liked);
+  const prov = S.services.flatMap(s => s.ids);
+  const base = { watch_region: S.region, include_adult: false, language: 'en-US', with_genres: g, 'vote_count.gte': 300 };
+  if (era) base['primary_release_date.gte'] = `${Math.max(1940, Math.round(era.center - era.spread * 2))}-01-01`;
+  const qs = [
+    { ...base, sort_by: 'popularity.desc', page: 1 }, { ...base, sort_by: 'popularity.desc', page: 2 },
+    { ...base, sort_by: 'vote_average.desc', 'vote_count.gte': 1500, page: 1 },
+  ];
+  if (prov.length) {
+    const pb = { ...base, with_watch_providers: prov.join('|'), with_watch_monetization_types: 'flatrate|free|ads' };
+    qs.push({ ...pb, sort_by: 'popularity.desc', page: 1 }, { ...pb, sort_by: 'popularity.desc', page: 2 }, { ...pb, sort_by: 'vote_average.desc', 'vote_count.gte': 1000, page: 1 });
+  }
+  const res = await Promise.all(qs.map(q => api.get('/discover/movie', q).catch(() => ({ results: [] }))));
+  return res.flatMap(r => (r.results || []).map(x => x.id));
+}
+
 async function buildPool() {
   if (pool.building || !api) return;
   pool.building = true; pool.error = null; pool.done = 0; pool.total = 0;
@@ -131,10 +156,13 @@ async function buildPool() {
     const bump = (id, w) => { if (!exclude.has(id)) weight.set(id, (weight.get(id) || 0) + w); };
     liked.forEach(m => allRecs(m).forEach((id, i) => bump(id, 1 / (1 + i / 10))));
     (await discoverIds(rated)).forEach((id, i) => bump(id, 0.5 / (1 + i / 40)));
+    const g = S.genre;
+    if (g) (await genreIds(g, liked)).forEach((id, i) => bump(id, 0.9 / (1 + i / 60)));
     S.watchlist.forEach(id => weight.set(id, 99));
-    const ids = [...weight.entries()].sort((a, b) => b[1] - a[1]).slice(0, 320).map(x => x[0]);
+    const ids = [...weight.entries()].sort((a, b) => b[1] - a[1]).slice(0, g ? 420 : 320).map(x => x[0]);
     await detailsMany(ids, (d, t) => { pool.done = d; pool.total = t; tick(); });
     S.lastBuilt = Date.now();
+    if (g) S.genreBuilt = { ...(S.genreBuilt || {}), [g]: Date.now() };
     persist();
   } catch (e) {
     pool.error = e;
@@ -153,6 +181,8 @@ function recompute() {
     myBrands: myBrands(),
     mode: 'all',
     today: today(),
+    soft: Object.fromEntries(S.watchlist.map(id => [id, 0.5])),
+    focusGenre: S.genre || null,
   });
   recs = S.mode === 'mine' && S.services.length ? recsAll.filter(r => r.onMine) : recsAll;
 }
@@ -171,7 +201,7 @@ const restore = s => { const o = JSON.parse(s); S.ratings = o.r; S.ratedAt = o.a
 
 function rememberTitle(id) {
   if (S.titles[id]) return;
-  const m = cache.get(id);
+  const m = cache.get(id) || liteMap.get(id);
   if (m) S.titles[id] = { id, title: m.title, year: m.year, poster: m.poster };
 }
 
@@ -200,8 +230,9 @@ function act(id, kind) {
     like: `Got it. More like ${t}.`, dislike: `Got it. Less like ${t}.`, clear: 'Rating removed',
     save: 'Added to watchlist', unsave: 'Removed from watchlist', hide: `${t} hidden`,
   }[kind];
-  toast(msg, () => { restore(before); persist(); recompute(); render(); if (sheetId) refreshSheet(); });
+  toast(msg, () => { restore(before); persist(); recompute(); render(); if (typeof sheetId === 'number') refreshSheet(); });
   if (kind === 'like') expandFrom(id);
+  else if (kind === 'dislike' && !cache.has(id)) details(id).then(() => { recompute(); if (!sheetId) render(); }).catch(() => {});
 }
 
 function leaveThen(id, fn) {
@@ -278,24 +309,27 @@ function tick() {
 
 function renderHome() {
   const hasSvc = S.services.length > 0;
-  const seg = hasSvc ? `<div class="seg" role="group" aria-label="Show picks">${[['mine', 'On my services'], ['all', 'Everywhere']].map(([k, l]) =>
-    `<button data-act="mode" data-v="${k}" aria-pressed="${S.mode === k}">${l}</button>`).join('')}</div>` : '';
+  const gname = S.genre ? genreName(S.genre) : '';
+  const seg = `<div class="filters">${hasSvc ? `<div class="seg" role="group" aria-label="Show picks">${[['mine', 'On my services'], ['all', 'Everywhere']].map(([k, l]) =>
+    `<button data-act="mode" data-v="${k}" aria-pressed="${S.mode === k}">${l}</button>`).join('')}</div>` : ''}
+    <div class="genre-pick"><button class="genre-btn ${S.genre ? 'on' : ''}" data-act="genres" aria-haspopup="dialog">${ic('grid')}<span>${S.genre ? esc(gname) : 'Genre'}</span>${ic('chev', 'chev')}</button>${S.genre ? `<button class="genre-x" data-act="genre" data-g="0" aria-label="Show all genres">${ic('x')}</button>` : ''}</div></div>`;
   const loved = Object.values(S.ratings).filter(v => v > 0).length;
   if (!loved) return `${empty('heart', 'Love a few movies first', 'Your picks are built from movies you love.', '<a class="btn primary" href="#add">Add favorites</a>')}`;
   if (pool.error && !recs.length) return seg + errorHTML(pool.error);
   if (!recs.length) {
     if (pool.building) return seg + progressHTML() + skeleton(9);
+    if (S.genre) return seg + empty('film', `No ${gname} picks${S.mode === 'mine' && hasSvc ? ' on your services' : ''} yet`, 'Try Everywhere, refresh, or love a few movies in this genre.', `<div class="empty-acts">${S.mode === 'mine' && hasSvc ? '<button class="btn ghost" data-act="mode" data-v="all">Show everywhere</button>' : '<button class="btn ghost" data-act="refresh">Refresh</button>'}<button class="btn ghost" data-act="genre" data-g="0">All genres</button></div>`);
     if (S.mode === 'mine' && hasSvc) return seg + empty('film', 'Nothing on your services yet', 'Try Everywhere, add more services, or love a few more movies.', '<button class="btn ghost" data-act="mode" data-v="all">Show everywhere</button>');
     return seg + empty('film', 'No picks yet', 'Tap refresh to look again.', '<button class="btn ghost" data-act="refresh">Refresh</button>');
   }
   const [h, ...more] = recs;
   const quick = quickPicks(h.movie.id);
-  const qIds = new Set(quick.map(r => r.movie.id));
+  const qIds = new Set(quick.map(m => m.id));
   const rest = more.filter(r => !qIds.has(r.movie.id));
   return `${seg}${pool.building ? progressHTML() : ''}${pool.error ? `<p class="note">${esc(pool.error.message)} <button class="link-btn" data-act="refresh">Try again</button></p>` : ''}
   ${heroHTML(h)}
   ${quick.length >= 3 ? quickHTML(quick) : ''}
-  <h2 class="sec-title">More picks</h2>
+  <h2 class="sec-title">More ${S.genre ? esc(gname) + ' ' : ''}picks</h2>
   <div class="grid">${rest.slice(0, shown).map(cardHTML).join('')}</div>
   ${rest.length > shown ? '<div class="more"><button class="btn ghost" data-act="more">Show more</button></div>' : ''}
   <p class="attrib">Data from TMDB · Streaming info from JustWatch</p>`;
@@ -306,7 +340,7 @@ function heroHTML(r) {
   return `<section class="hero" data-card="${m.id}">
     <button class="hero-media" data-act="open" data-id="${m.id}" aria-label="${esc(m.title)} details">${m.backdrop ? `<img src="${esc(IMG(m.backdrop, 'w1280'))}" alt="">` : posterImg(m, 'w780')}</button>
     <div class="hero-body">
-      <p class="eyebrow">Top pick for you</p>
+      <p class="eyebrow">Top ${S.genre ? esc(genreName(S.genre)) + ' ' : ''}pick for you</p>
       <h1><button data-act="open" data-id="${m.id}">${esc(m.title)}</button></h1>
       <p class="meta">${metaLine(m)}</p>
       <p class="why">${whyHTML(r.why)}</p>
@@ -315,20 +349,63 @@ function heroHTML(r) {
   </section>`;
 }
 
-// Well-known movies close to your taste that you've probably seen: one tap teaches the app a lot.
+// "Seen any of these?": the best-known movies near your taste. Half come from your picks,
+// half from a feed of the most-watched movies in your era and genres that keeps paging as you rate.
+const quickFeed = {};
+const quickKey = () => (S.genre ? 'g' + S.genre : 'all');
+const rateable = (m, skip) => !skip.has(m.id) && S.ratings[m.id] == null;
+const quickSkip = extra => new Set([...(S.unseen || []), ...S.watchlist, ...S.hidden, ...extra]);
+
+async function loadQuick() {
+  const key = quickKey();
+  const f = quickFeed[key] || (quickFeed[key] = { items: [], page: 0, loading: false, done: false });
+  if (f.loading || f.done || !api) return;
+  f.loading = true;
+  try {
+    const rated = Object.keys(S.ratings).map(id => cache.get(+id)).filter(Boolean);
+    const era = eraProfile(rated.filter(m => S.ratings[m.id] > 0));
+    const t = tasteSummary(rated, S.ratings);
+    const skip = quickSkip([]);
+    for (let tries = 0; tries < 3 && !f.done; tries++) {
+      f.page++;
+      const q = { sort_by: 'vote_count.desc', include_adult: false, language: 'en-US', page: f.page };
+      if (era) q['primary_release_date.gte'] = `${Math.max(1940, Math.round(era.center - era.spread * 1.5))}-01-01`;
+      if (S.genre) q.with_genres = S.genre;
+      else if (t.genreIds.length) q.with_genres = t.genreIds.slice(0, 4).join('|');
+      const d = await api.get('/discover/movie', q);
+      for (const r of d.results || []) {
+        if (r.adult) continue;
+        const m = { ...fromResult(r), votes: r.vote_count };
+        if (!liteMap.has(m.id)) liteMap.set(m.id, m);
+        f.items.push(m);
+      }
+      if (f.page >= Math.min(d.total_pages || 1, 60)) f.done = true;
+      if (f.items.filter(m => rateable(m, skip)).length >= 12) break;
+    }
+  } catch { f.done = true; }
+  f.loading = false;
+  if (S.setup >= 3 && route() === 'home' && !sheetId && quickKey() === key) render();
+}
+
 function quickPicks(heroId) {
-  const skip = new Set([...(S.unseen || []), heroId]);
-  return recsAll.slice(0, 150)
-    .filter(r => (r.movie.votes || 0) >= 2500 && !skip.has(r.movie.id))
+  const skip = quickSkip([heroId]);
+  const out = [], seen = new Set();
+  const push = m => { if (out.length < 8 && rateable(m, skip) && !seen.has(m.id)) { seen.add(m.id); out.push(m); } };
+  recsAll.slice(0, 150)
+    .filter(r => (r.movie.votes || 0) >= 2500)
     .sort((a, b) => (b.score + 0.6 * b.fam) - (a.score + 0.6 * a.fam))
-    .slice(0, 8);
+    .slice(0, 4).forEach(r => push(r.movie));
+  const f = quickFeed[quickKey()];
+  (f ? f.items : []).forEach(push);
+  if (!f || (!f.done && f.items.filter(m => rateable(m, skip)).length < 12)) setTimeout(loadQuick, 0);
+  return out;
 }
 
 function quickHTML(list) {
   return `<section class="quick" aria-labelledby="quickTitle">
     <div class="quick-head"><h2 class="sec-title" id="quickTitle">Seen any of these?</h2>
     <p class="muted small">Rating movies you’ve already watched is the fastest way to sharpen your picks.</p></div>
-    <div class="quick-row">${list.map(({ movie: m }) => `<article class="qr" data-card="${m.id}">
+    <div class="quick-row">${list.map(m => `<article class="qr" data-card="${m.id}">
       <button class="qr-poster" data-act="open" data-id="${m.id}" aria-label="${esc(m.title)} details">${posterImg(m, 'w185')}</button>
       <p class="qr-t">${esc(m.title)}</p><p class="qr-y">${m.year || ''}</p>
       <div class="qr-acts">
@@ -606,6 +683,7 @@ async function openSheet(id) {
   catch (e) { if (sheetId === id) { const p = $('.sheet-loading', el); if (p) p.textContent = e.message; } }
 }
 function refreshSheet() {
+  if (typeof sheetId !== 'number') return;
   const m = getMovie(sheetId);
   if (!m) return;
   const panel = $('.sheet-panel'), top = panel ? panel.scrollTop : 0;
@@ -613,6 +691,37 @@ function refreshSheet() {
   const p2 = $('.sheet-panel');
   if (p2) p2.scrollTop = top;
 }
+function openGenres() {
+  sheetId = 'genres';
+  const counts = new Map();
+  for (const [id, r] of Object.entries(S.ratings)) {
+    const m = cache.get(+id);
+    for (const g of m?.genres || []) {
+      const c = counts.get(g.id) || { love: 0, nah: 0 };
+      r > 0 ? c.love++ : c.nah++;
+      counts.set(g.id, c);
+    }
+  }
+  const list = [...GENRES].sort((a, b) => ((counts.get(b[0])?.love || 0) - (counts.get(a[0])?.love || 0)) || a[1].localeCompare(b[1]));
+  const sub = g => { const c = counts.get(g); if (!c) return 'Nothing rated yet';
+    return [c.love ? `${c.love} loved` : '', c.nah ? `${c.nah} not for me` : ''].filter(Boolean).join(' · '); };
+  const el = $('#sheet');
+  el.innerHTML = `<div class="sheet-bg" data-act="close"></div>
+  <div class="sheet-panel genre-panel" role="dialog" aria-modal="true" aria-labelledby="gTitle">
+    <button class="icon-btn sheet-x" data-act="close" aria-label="Close">${ic('x')}</button>
+    <div class="genre-body">
+      <h2 id="gTitle">Pick a genre</h2>
+      <p class="muted small">Picks in that genre, using everything you’ve loved and passed on.</p>
+      <div class="genre-grid">
+        <button class="genre ${!S.genre ? 'on' : ''}" data-act="genre" data-g="0"><span class="g-name">All genres</span><span class="g-sub">Everything</span></button>
+        ${list.map(([g, n]) => `<button class="genre ${S.genre === g ? 'on' : ''}" data-act="genre" data-g="${g}"><span class="g-name">${esc(n)}</span><span class="g-sub">${esc(sub(g))}</span></button>`).join('')}
+      </div>
+    </div>
+  </div>`;
+  el.classList.add('open');
+  document.body.classList.add('lock');
+}
+
 function closeSheet() {
   sheetId = null;
   $('#sheet').classList.remove('open');
@@ -666,7 +775,10 @@ function render() {
   else if (r === 'services') html = renderServicesPage(true);
   else if (r === 'add') html = renderTastePage(true);
   else html = shell(r, r === 'watch' ? renderWatch() : r === 'you' ? renderYou() : renderHome());
+  const qx = $('.quick-row')?.scrollLeft || 0;
   $('#app').innerHTML = html;
+  const qr = $('.quick-row');
+  if (qr && qx) qr.scrollLeft = qx;
   const services = S.setup === 1 || (S.setup >= 3 && r === 'services');
   const taste = S.setup === 2 || (S.setup >= 3 && r === 'add');
   if (services) loadProviders();
@@ -704,6 +816,16 @@ function onClick(e) {
       if (inSheet) { act(id, a); refreshSheet(); break; }
       leaveThen(id, () => act(id, a)); break;
     case 'hide': closeSheet(); leaveThen(id, () => act(id, 'hide')); break;
+    case 'genres': openGenres(); break;
+    case 'genre': {
+      const g = +b.dataset.g || null;
+      closeSheet();
+      if (g === (S.genre || null)) break;
+      S.genre = g; persist(); shown = 24;
+      recompute(); render(); window.scrollTo(0, 0);
+      if (g && Date.now() - ((S.genreBuilt || {})[g] || 0) > 3 * 864e5) buildPool();
+      break;
+    }
     case 'unseen': leaveThen(id, () => { S.unseen = [...(S.unseen || []), id].slice(-500); persist(); render(); }); break;
     case 'undo': if (undoFn) { const f = undoFn; undoFn = null; $('#toast').classList.remove('show'); f(); } break;
     case 'mode': S.mode = b.dataset.v; persist(); shown = 24; recompute(); render(); break;
